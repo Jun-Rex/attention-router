@@ -2,10 +2,12 @@
 
 import argparse
 import json
+import os
 import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import closing
 from pathlib import Path
@@ -18,10 +20,12 @@ read -r stamp
 case "$stamp" in ''|*[!0-9]*) exit 1;; esac
 now=$(date +%s)
 test "$stamp" -le "$((now+60))" && test "$stamp" -ge "$((now-210))" || exit 1
-if [ -f cycle ] && [ "$(cat cycle)" -ge "$stamp" ]; then exit 0; fi
+if [ ! -f cycle ] || [ "$(cat cycle)" -lt "$stamp" ]; then
 tmp=$(mktemp .cycle.XXXXXXXX)
 printf '%s\n' "$stamp" > "$tmp"
 mv -f "$tmp" cycle
+fi
+if [ -f ../state/watch.json ]; then cat ../state/watch.json; fi
 """
 
 
@@ -57,10 +61,28 @@ def publish(home, config, host):
         ],
         input=f"{stamp}\n".encode(),
         timeout=12,
-        stdout=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         check=False,
     )
+    if result.returncode == 0 and isinstance(result.stdout, bytes) and result.stdout:
+        info = json.loads(result.stdout)
+        last = info["last"]
+        if type(last) != int or last <= 0:
+            raise ValueError
+        outages = []
+        for event in info.get("outages", []):
+            start, end, status = event["start"], event.get("end"), event["result"]
+            if (
+                type(start) is int
+                and (end is None or type(end) is int)
+                and status in ("accepted", "failed", "unknown", "unsent")
+            ):
+                outages.append({"start": start, "end": end, "result": status})
+        data = {"last": last, "outages": outages}
+        with tempfile.NamedTemporaryFile(dir=home, delete=False) as f:
+            f.write(json.dumps(data).encode())
+        os.replace(f.name, home / "nas-observed.json")
     return result.returncode
 
 
@@ -72,5 +94,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         sys.exit(publish(args.home, args.ssh_config, args.host))
-    except (ValueError, OSError, sqlite3.Error, subprocess.TimeoutExpired):
+    except (ValueError, KeyError, TypeError, OSError, sqlite3.Error, subprocess.TimeoutExpired):
         sys.exit(1)

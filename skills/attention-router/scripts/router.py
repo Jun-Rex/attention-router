@@ -8,6 +8,8 @@ import time
 import uuid
 from zoneinfo import ZoneInfo
 
+import operations
+
 ID = re.compile(r"[A-Za-z0-9_.:-]{1,96}")
 FIELDS = {
     "source",
@@ -37,6 +39,7 @@ DEFAULTS = {
     "bark_config": None,
     "prefer_cards": False,
     "sync_feedback": False,
+    "operations": False,
 }
 # Only operator-authored public labels and counts may reach external channels.
 CHANNELS = {"mac", "bark", "feishu", "feishu_card", "feishu_reply"}
@@ -60,6 +63,7 @@ def configure(raw):
     cfg = {**DEFAULTS, **raw}
     require(type(cfg["prefer_cards"]) is bool, "卡片优先设置不合法")
     require(type(cfg["sync_feedback"]) is bool, "原消息状态更新配置错误")
+    require(type(cfg["operations"]) is bool, "运营统计开关无效")
     cfg["tz"] = ZoneInfo(cfg["timezone"])
     require(isinstance(cfg["windows"], list) and cfg["windows"], "需要汇总时刻")
     cfg["times"] = sorted({dt.datetime.strptime(t, "%H:%M").time() for t in cfg["windows"]})
@@ -184,7 +188,11 @@ class Router:
         self.db.row_factory = sqlite3.Row
         from workflow import FLOW_SCHEMA
 
-        self.db.executescript(SCHEMA + FLOW_SCHEMA)
+        self.db.executescript(SCHEMA + FLOW_SCHEMA + operations.SCHEMA)
+
+    @property
+    def track(self):
+        return self.get("ops_since") is not None
 
     def get(self, key, default=None):
         r = self.db.execute("SELECT value FROM meta WHERE name=?", (key,)).fetchone()
@@ -193,7 +201,7 @@ class Router:
     def set(self, key, value):
         self.db.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (key, json.dumps(value)))
 
-    def ingest(self, events, now, snapshot=None, *, comparison=None):
+    def ingest(self, events, now, snapshot=None, *, comparison=None, sampled=False):
         counts = {"changed": 0, "refreshed": 0, "duplicate": 0, "stale": 0, "observed": 0}
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -210,6 +218,12 @@ class Router:
                     if e["seq"] == row["seq"]:
                         require(row["payload"] == data, "同一版本出现冲突，请核对来源")
                         counts["duplicate"] += 1
+                        if self.track and not sampled and e["state"] in ("blocked", "needs_human"):
+                            self.db.execute(
+                                """INSERT INTO ops_days(day,repeats) VALUES (?,1)
+                                ON CONFLICT(day) DO UPDATE SET repeats=repeats+1""",
+                                (operations.bucket(now),),
+                            )
                     else:
                         counts["stale"] += 1
                     continue
@@ -239,6 +253,11 @@ class Router:
                         self.db.execute(
                             "UPDATE cases SET seq=?,payload=? WHERE id=?", (e["seq"], data, row["id"])
                         )
+                        if self.track and old.get("expires") != e.get("expires"):
+                            self.db.execute(
+                                "UPDATE ops_decisions SET expiry=? WHERE ref=?",
+                                (e.get("expires"), f"{row['id']}.{row['revision']}"),
+                            )
                         counts["refreshed"] += 1
                         continue
                 self.db.execute(
@@ -248,6 +267,8 @@ class Router:
                     (*key, e["seq"], e["seq"], data, now),
                 )
                 register(self, key, now, row)
+                if self.track:
+                    operations.received(self, row, e, now)
                 if comparison is not None:
                     require(
                         e["source"] == "selection"
@@ -278,13 +299,13 @@ class Router:
     def ingest_feed(self, events, now, snapshot=None):
         """Trusted collector only. One corrupt item cannot cancel other sources or pages."""
         try:
-            self.ingest(events, now, snapshot)
+            self.ingest(events, now, snapshot, sampled=True)
             return 0
         except (ValueError, TypeError, OverflowError, RecursionError):
             bad = 0
             for event in events:
                 try:
-                    self.ingest([event], now)
+                    self.ingest([event], now, sampled=True)
                 except (ValueError, TypeError, OverflowError, RecursionError):
                     bad += 1
             if snapshot is not None:
@@ -490,6 +511,10 @@ class Router:
             not case["ongoing"] or (kind == "reply" and case.get("answer") == value),
             "自动处理中，等待结果",
         )
+        if self.track and kind in ("ack", "reply", "snooze"):
+            self.db.execute(
+                "UPDATE ops_decisions SET acted=? WHERE ref=? AND acted IS NULL", (now, ref)
+            )
         if kind == "snooze":
             require(
                 type(value) is int
@@ -648,6 +673,11 @@ class Router:
                     "INSERT INTO deliveries VALUES(?,?,?,?,?,?,?)",
                     (token, now, tier, batch["channel"], "unknown", "reserved", None),
                 )
+                if self.track:
+                    self.db.executemany(
+                        "UPDATE ops_decisions SET attempted=1 WHERE ref=?",
+                        [(ref,) for ref in batch["refs"]],
+                    )
                 self.db.executemany(
                     "INSERT INTO claims VALUES(?,?,?)", [(ref, tier, token) for ref in batch["refs"]]
                 )

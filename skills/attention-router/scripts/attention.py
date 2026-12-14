@@ -423,6 +423,10 @@ def main():
     elif args.op in ("cycle", "dispatch"):
         stats = {}
         errors = {}
+        if args.op == "cycle" and args.send and cfg["operations"]:
+            from operations import begin
+
+            begin(r, now)
         if args.op == "cycle" and cfg["console"]:
             src = cfg["console"]
             try:
@@ -545,6 +549,13 @@ def main():
                 r.set(
                     "cycle", {"at": now, "send": args.send, "fallback": cfg["routes"].get("fallback")}
                 )
+            if cfg["operations"]:
+                from operations import publish
+
+                publish(r, home, int(time.time()))
+            elif r.track:
+                with r.db:
+                    r.db.execute("DELETE FROM meta WHERE name='ops_since'")
         output(
             {
                 "console": stats,

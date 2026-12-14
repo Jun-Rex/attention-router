@@ -332,6 +332,10 @@ def finish(r, name, job, reply, now):
         stage = f["phase"]
         if stage == "verify" and result == "verified":
             nxt = "done"
+            if r.track:
+                from operations import close
+
+                close(r, job["ref"], now)
         elif stage == "auto" and result == "handoff":
             remaining = flow["auto"][f["hop"] + 1 :]
             safe = not reply.get("fallback") or remaining[:1] == ["recheck"]

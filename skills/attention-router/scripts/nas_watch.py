@@ -55,13 +55,22 @@ def observe(prev, stamp, now):
     """One outage stays latched across restart and a single brief reconnection."""
     last = prev.get("last", 0)
     state = prev.copy()
+    outages = [dict(v) for v in prev.get("outages", []) if v.get("end", now) >= now - 90 * 86400]
+    if outages:
+        state["outages"] = outages
+    else:
+        state.pop("outages", None)
     if stamp > last:
         state["last"] = stamp
+        if "alarm" not in state and outages and "end" not in outages[-1]:
+            outages[-1]["end"] = stamp
         if "alarm" in state:
             if not state.get("recovering") or stamp - last > FRESH:
                 state["recovering"] = stamp
             elif stamp - state["recovering"] >= 30:
-                state = {"last": stamp}
+                if outages and "end" not in outages[-1]:
+                    outages[-1]["end"] = stamp
+                state = {"last": stamp, "outages": outages}
     if now - state.get("last", 0) > FRESH:
         state.pop("recovering", None)
     return state
@@ -115,6 +124,10 @@ def tick(path, signal, uptime, *, clock=time.time, dial=connect):
         save(path, state)
     if not due(state, now, uptime):
         return
+    outages = state.setdefault("outages", [])
+    if not outages or "end" in outages[-1]:
+        outages.append({"start": state["last"] + LIMIT, "result": "unsent"})
+        save(path, state)
     # A failed TLS connection has not sent a notification. Check again on the next poll.
     try:
         client, key = dial()
@@ -124,12 +137,15 @@ def tick(path, signal, uptime, *, clock=time.time, dial=connect):
         now = int(clock())
         refreshed = observe(state, sample(signal, now), now)
         if not due(refreshed, now, uptime):
+            refreshed["outages"][-1]["end"] = refreshed["last"]
             save(path, refreshed)
             return
         # Reserve after the handshake but before sending. A crash cannot replay a POST.
         state.update(alarm="unknown", attempted=now)
+        outages[-1]["result"] = "unknown"
         save(path, state)
         state["alarm"] = post(client, key)
+        outages[-1]["result"] = state["alarm"]
         save(path, state)
     finally:
         client.close()

@@ -18,6 +18,32 @@ T = 1800000000
 
 
 class Pulse(unittest.TestCase):
+    def test_only_read_back_heartbeat_and_fixed_incident_fields(self):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch("nas_heartbeat.subprocess.run") as run,
+            patch("nas_heartbeat.read_cycle", return_value=T),
+        ):
+            start = T - 900
+            run.return_value.returncode = 0
+            run.return_value.stdout = json.dumps(
+                {
+                    "last": T,
+                    "private": "HIDDEN",
+                    "outages": [
+                        {"start": start, "end": T, "result": "accepted", "key": "HIDDEN"},
+                        {"start": T, "result": "HIDDEN"},
+                    ],
+                }
+            ).encode()
+            home = Path(folder)
+            self.assertEqual(beat.publish(home, "config", "fixture"), 0)
+            self.assertEqual(
+                json.loads((home / "nas-observed.json").read_bytes()),
+                {"last": T, "outages": [{"start": start, "end": T, "result": "accepted"}]},
+            )
+            self.assertEqual(run.call_args.kwargs["input"], f"{T}\n".encode())
+
     def test_live_cycles_only_and_minimal_disclosure(self):
         with tempfile.TemporaryDirectory() as folder, patch("nas_heartbeat.subprocess.run") as run:
             base = Path(folder)
@@ -88,7 +114,11 @@ class NasWatch(unittest.TestCase):
         self.client.request.assert_called_once()
         self.pulse(4600)
         self.assertIn("alarm", self.tick(4601))
-        self.assertNotIn("alarm", self.pulse(4660))
+        settled = self.pulse(4660)
+        self.assertNotIn("alarm", settled)
+        self.assertEqual(
+            settled["outages"], [{"start": T + 600, "result": "accepted", "end": T + 4660}]
+        )
         self.tick(5260)
         self.assertEqual(self.client.request.call_count, 2)
         self.assertNotIn("hidden", self.file.read_text())
@@ -98,7 +128,10 @@ class NasWatch(unittest.TestCase):
         self.dial.side_effect = OSError
         self.assertNotIn("alarm", self.tick(601))
         self.dial.side_effect = lambda: self.signal.write_text(str(T + 615)) and (self.client, "hidden")
-        self.assertEqual(self.tick(615), {"last": T + 615})
+        self.assertEqual(
+            self.tick(615),
+            {"last": T + 615, "outages": [{"start": T + 600, "result": "unsent", "end": T + 615}]},
+        )
         self.client.request.assert_not_called()
 
     def test_silence_survives_network_gap_then_one_post(self):
