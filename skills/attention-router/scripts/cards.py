@@ -41,10 +41,11 @@ def _cli(app):
         os.getenv("ATTENTION_LARK_PROFILE") or app,
     ]
     check = subprocess.run(cli + ["whoami", "--as", "bot"], capture_output=True, timeout=6, check=False)
+    if check.returncode:
+        raise OSError("无法核实应用身份")
     identity = json.loads(check.stdout)
     if (
-        check.returncode
-        or not isinstance(identity, dict)
+        not isinstance(identity, dict)
         or identity.get("appId") != app
         or identity.get("identity") != "bot"
         or identity.get("available") is not True
@@ -187,9 +188,11 @@ def refresh_subscription(router, now):
 
 
 def choices_for(source, item):
-    if source.get("card_public") or (
-        item["source"] == "selection" and source.get("allow_ab") and item.get("choices") == ["A", "B"]
-    ):
+    if item["source"] == "selection":
+        if source.get("allow_ab") and item.get("choices") == ["A", "B"] and item.get("comparison"):
+            return item["choices"]
+        return []
+    if source.get("card_public"):
         return item.get("choices", [])
     return []
 
@@ -199,6 +202,7 @@ def _snapshot(item, public):
         item["ref"],
         item["snooze"],
         item.get("choices"),
+        *([item["comparison"]] if item.get("comparison") else []),
         item.get("title") if public else None,
         public,
     )
@@ -208,23 +212,73 @@ def _text(content, **style):
     return {"tag": "plain_text", "content": content, **style}
 
 
+def heading(router, item, now):
+    from datetime import datetime
+
+    from locator import kind_name
+
+    source = router.cfg["sources"][item["source"]]
+
+    def when(t):
+        dt = datetime.fromtimestamp(t, router.cfg["tz"])
+        return dt.strftime(
+            "%H:%M"
+            if dt.date() == datetime.fromtimestamp(now, router.cfg["tz"]).date()
+            else "%m-%d %H:%M"
+        )
+
+    name = item["title"] if source.get("card_public") else source["label"]
+    label = f"{name} · {item['ref']}"
+    if item.get("wait_code"):
+        app = "Codex" if item["source"] == "mac1" else "虚拟机"
+        if item.get("missed"):
+            return f"{app} · {item['wait_code'].upper()} · 上次等待已过期，回原会话核实"
+        label = f"{app} · {item['wait_code'].upper()} · {kind_name(item)}，回原会话处理"
+    if item.get("latest"):
+        label += " · 最迟提醒 " + when(item["latest"])
+    if item.get("expires"):
+        label += " · " + when(item["expires"]) + " 失效"
+    if item.get("phase") == "uncertain":
+        label += "\n请回本机核对执行结果，系统没有自动重做。"
+    elif item["source"] == "selection":
+        if choices_for(source, item):
+            label += "\n选定后在本机生成并核验定稿，不会发布。"
+        else:
+            label += "\n请在本机核对两版，再打开收件箱选版。"
+    elif source.get("card_public") and item.get("choices") and item.get("recommend") in item["choices"]:
+        label += "\n建议 " + item["recommend"]
+    return label
+
+
 def _card(router, items, now):
     """Only a local binding knows which operation a random button key denotes."""
     urgent = any(i.get("tier") == "urgent" for i in items)
     color = "orange" if urgent else "blue"
-    title = ("现在需要你" if urgent else "待你处理") + f" · {len(items)} 项"
+    more = max(len(items) - 3, items[0].get("more", 0))
+    title = ("请尽快处理" if urgent else "待你处理") + f" · {min(3, len(items))} 项"
     blocks, bindings = [], []
     for item in items[:3]:
         source = router.cfg["sources"][item["source"]]
         public = source.get("card_public") is True
-        heading = item["title"] if public else source["label"] + " · " + item["ref"]
+        caption = heading(router, item, now)
         fields = [
-            {"tag": "div", "text": _text(heading, text_size="heading-4" if not blocks else "normal")}
+            {"tag": "div", "text": _text(caption, text_size="heading-4" if not blocks else "normal")}
         ]
         choices = choices_for(source, item)
-        options = [(label, "reply", i) for i, label in enumerate(choices)]
-        if not options:
-            options.append(("我来处理", "ack", None))
+        ab = item["source"] == "selection" and bool(choices)
+        if ab:
+            a, b = item["comparison"]
+            fields.append(
+                {
+                    "tag": "collapsible_panel",
+                    "expanded": True,
+                    "header": {"title": _text("查看两版差异")},
+                    "elements": [{"tag": "div", "text": _text(f"A · {a}\nB · {b}")}],
+                }
+            )
+        options = [("选 " + label if ab else label, "reply", i) for i, label in enumerate(choices)]
+        if not options or ab:
+            options.append(("我已接手，停止提醒", "ack", None))
         if (
             not item.get("answer")
             and now + 1800 <= item.get("latest", float("inf"))
@@ -237,7 +291,7 @@ def _card(router, items, now):
                 {
                     "tag": "button",
                     "width": "fill",
-                    "type": "default" if bindings else "primary_filled",
+                    "type": "default" if bindings or operation == "reply" else "primary_filled",
                     "text": _text(label),
                     "behaviors": [{"type": "callback", "value": {"attention": nonce}}],
                 }
@@ -260,10 +314,8 @@ def _card(router, items, now):
             }
         )
     note = (
-        f"另有 {len(items) - 3} 项，请查看本机收件箱。"
-        if len(items) > 3
-        else "接手后停止提醒，完成以原任务为准。"
-    )
+        f"另有 {more} 项未展开，将分批提醒。" if more else ""
+    ) + "接手后本次不再提醒，仍需在原任务完成处理。"
     blocks.append({"tag": "div", "text": _text(note, text_size="notation", text_color="grey")})
     return {
         "schema": "2.0",
@@ -315,7 +367,10 @@ def _send(router, token, items, now, msg_type, render, status_key, bind=None):
         if str(UUID(token)) != token or not items:
             raise ValueError
         app, person = _owner()
-        cli = _cli(app)
+        try:
+            cli = _cli(app)
+        except (OSError, subprocess.TimeoutExpired):
+            return {"state": "failed", "reason": "cards_preflight"}
         content, buttons = render(router, items, now)
         router.db.execute(BUTTONS)
     except (KeyError, ValueError, TypeError, OSError, subprocess.TimeoutExpired, sqlite3.Error):
@@ -359,6 +414,10 @@ def _send(router, token, items, now, msg_type, render, status_key, bind=None):
             router.db.execute("DELETE FROM card_buttons WHERE sent<=?", (now - TTL,))
             if bind:
                 bind(msg)
+            if router.cfg.get("sync_feedback"):
+                import feedback
+
+                feedback.remember(router, msg, msg_type, items, content, now, _digest(app, person))
             router.db.executemany("DELETE FROM card_buttons WHERE ref=?", [(i["ref"],) for i in items])
             router.db.executemany(
                 "INSERT INTO card_buttons VALUES(?,?,?,?,?,?,?,?,?)",
@@ -385,7 +444,9 @@ def apply_event(router, payload, now):
             or not payload.get("event_id")
         ):
             return ignored
-        value = json.loads(payload["action_value"])
+        value = payload["action_value"]
+        if isinstance(value, str):
+            value = json.loads(value)
         if not isinstance(value, dict) or not re.fullmatch("[0-9a-f]{32}", value.get("attention", "")):
             return ignored
         router.db.execute(BUTTONS)
@@ -475,7 +536,8 @@ def _binding_pending(router, event_key, event, app, person, now):
                 and event["event_id"]
             ):
                 return False
-            nonce = json.loads(event["action_value"])["attention"]
+            value = event["action_value"]
+            nonce = (json.loads(value) if isinstance(value, str) else value)["attention"]
             if not re.fullmatch("[0-9a-f]{32}", nonce):
                 return False
             for name in ("operator_id", "host", "action_tag", "event_id"):
@@ -550,6 +612,22 @@ def _receive(router, event_key, event, app, person, handler, waiting=None):
     # Snapshot before applying. A concurrent commit cannot race the final check.
     candidate = waiting is not None and _binding_pending(router, event_key, event, app, person, now)
     result = handler(router, event, now)
+    if (
+        (not candidate or result["state"] != "ignored")
+        and event.get("app_id") == app
+        and (event.get("sender_id") == person or event.get("operator_id") == person)
+    ):
+        with router.db:
+            router.db.execute("BEGIN IMMEDIATE")
+            counts = router.get("callbacks", {})
+            field = event_key + "." + result["state"]
+            counts[field] = counts.get(field, 0) + 1
+            counts["last_at"] = now
+            router.set("callbacks", counts)
+        if result["state"] == "recorded" and router.cfg.get("sync_feedback"):
+            import feedback
+
+            feedback.sync(router, now, limit=1, ref_event=event)
     if candidate and result["state"] == "ignored" and len(waiting) < _PENDING_LIMIT:
         sent, fields, tag, command = candidate
         key = fields["event_id"] if event_key == EVENT else fields["message_id"]

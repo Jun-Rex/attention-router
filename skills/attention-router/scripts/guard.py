@@ -35,7 +35,7 @@ def inspect(home, now):
 
             # Claims must still point to the current decision. Allow active sends time to finish.
             rows = db.execute(
-                """SELECT c.ref, c.tier, d.at, d.state, a.payload
+                """SELECT c.ref, c.tier, d.at, d.state, a.payload, d.channel
                    FROM deliveries d JOIN claims c USING(token,tier)
                    JOIN cases a ON c.ref = a.id || '.' || a.revision
                    WHERE d.at BETWEEN ? AND ? AND a.ack=0 AND a.snooze<=?
@@ -45,16 +45,21 @@ def inspect(home, now):
             focus_until = meta("focus_until", 0)
             seen = set()
             gaps = muted = 0
-            for ref, tier, at, state, raw in rows:
+            managed = meta("cycle", {}).get("fallback") == "mac"
+            for ref, tier, at, state, raw, channel in rows:
                 if ref in seen:
                     continue
                 seen.add(ref)
+                # The router holds the durable, one-shot Mac fallback claim for Bark.
+                fallback_owned = tier == "fallback" or (
+                    managed and tier == "urgent" and channel == "bark"
+                )
                 if state not in ("failed", "unknown") or now - at < 60:
                     continue
                 case = json.loads(raw)
                 if case["state"] != "resolved" and now < case.get("expires", float("inf")):
                     gaps += 1
-                    muted += int(tier == "digest" and now < focus_until)
+                    muted += int(fallback_owned or (tier == "digest" and now < focus_until))
             return "ok", age, gaps, muted
     except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, AttributeError):
         return "unreadable", None, None, 0

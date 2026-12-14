@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 from zoneinfo import ZoneInfoNotFoundError
 
-from channels import send
+from channels import bark_ready, send
 from console_source import collect
 from router import Router, configure, require, short
 from workflow import process
@@ -66,6 +66,8 @@ def parse():
     cmd.add_argument("--b", required=True, type=Path)
     cmd.add_argument("--dest", required=True, type=Path)
     cmd.add_argument("--latest", type=int, help="最迟提醒的 Unix 秒")
+    cmd.add_argument("--share-a", help="允许在飞书展示的 A 版差异，不要含文件名或隐私")
+    cmd.add_argument("--share-b", help="允许在飞书展示的 B 版差异，与 --share-a 一同使用")
     commands.add_parser("status", help="检查覆盖、路由、投递与最后一次运行")
     commands.add_parser("emit", help="从标准输入接收 JSON Lines").add_argument(
         "--source", help="桥接外部输入时强制核对已绑定的来源"
@@ -91,6 +93,7 @@ def parse():
     cmd = commands.add_parser("run", help="跟踪一条本机命令，正常结束保持安静")
     cmd.add_argument("--title", required=True)
     cmd.add_argument("--minutes", type=int, required=True, help="含宽限的预期耗时")
+    cmd.add_argument("--latest", type=int, help="最迟提醒的 Unix 秒，不早于预期回报时间")
     cmd.add_argument("command", nargs=argparse.REMAINDER, help="-- 可执行文件 参数")
     return p.parse_args()
 
@@ -103,9 +106,15 @@ def show(rows, cfg, now):
         print("目前没有需要你接手的事项。用 attention status 查看覆盖范围。")
     for e in rows:
         status = "超时未回报 · " if e["state"] == "watch" else ""
-        print(f"[{e['ref']}] {status}{e['title']}  ·  {e['reason']}")
+        print(f"[{e['ref']}] {e['priority']} · {status}{e['title']}  ·  {e['reason']}")
         print(f"  {e['action']}  {e['impact']}")
-        details = [e["source"] + "/" + e["key"]]
+        details = []
+        if e.get("wait_code"):
+            from locator import kind_name, local_hint
+
+            details.append(kind_name(e) + " · " + local_hint(e))
+        if e.get("comparison"):
+            print("  A · " + e["comparison"][0] + "    B · " + e["comparison"][1])
         if e["snooze"] > now:
             details.append("推迟至 " + fmt(e["snooze"]))
         if e.get("occurrences", 0) > 1:
@@ -120,7 +129,8 @@ def show(rows, cfg, now):
                 details.append("建议 " + e["recommend"])
         if e.get("answer"):
             details.append("已选 " + e["answer"])
-        print("  " + " · ".join(details))
+        if details:
+            print("  " + " · ".join(details))
 
 
 def run_job(router, args, now, mask):
@@ -129,10 +139,15 @@ def run_job(router, args, now, mask):
         cmd and 0 < args.minutes <= 525600 and short(args.title), "请提供标题、分钟数和要执行的命令"
     )
     base = {"source": "jobs", "key": uuid.uuid4().hex[:16]}
+    timing = {}
+    if args.latest is not None:
+        require(args.latest >= now + args.minutes * 60, "最迟提醒时间不可早于预期回报")
+        timing["latest"] = args.latest
     router.ingest(
         [
             dict(
                 base,
+                **timing,
                 seq=1,
                 state="watch",
                 title=args.title,
@@ -159,6 +174,23 @@ def run_job(router, args, now, mask):
         rc = 130
     event = dict(base, seq=2, state="resolved")
     if rc:
+        if timing:
+            # If the overrun was already owned or paged, don't reopen its page on exit.
+            previous = next(
+                (
+                    item
+                    for item in router.inbox(int(time.time()))
+                    if item["source"] == "jobs" and item["key"] == base["key"]
+                ),
+                None,
+            )
+            if not previous or (
+                not previous["ack"]
+                and not router.db.execute(
+                    "SELECT 1 FROM claims WHERE ref=? AND tier='urgent'", (previous["ref"],)
+                ).fetchone()
+            ):
+                event.update(timing)
         event.update(
             state="blocked" if "jobs" in router.cfg["flows"] else "needs_human",
             title=args.title,
@@ -183,8 +215,14 @@ def review(r, home):
     for item in active:
         show([item], r.cfg, now)
         choices = item.get("choices", [])
-        options = [(str(i), label, "reply", label) for i, label in enumerate(choices, 1)]
-        options.append(("a", "我来处理", "ack", None))
+        options = [(chr(65 + i), "选 " + label, "reply", label) for i, label in enumerate(choices)]
+        if item["source"] == "selection" and choices:
+            print("  选定后生成本机定稿并核验，不会发布。")
+            if not item.get("comparison"):
+                import selection
+
+                print("  " + selection.local_comparison(home, item["key"]))
+        options.append(("K", "我已接手，停止本次提醒", "ack", None))
         if now + 1800 < min(item.get("latest", float("inf")), item.get("expires", float("inf"))):
             options.append(("s", "30 分钟后", "snooze", None))
         try:
@@ -193,7 +231,21 @@ def review(r, home):
             ).strip()
         except (KeyboardInterrupt, EOFError):
             break
-        selected = next((o for o in options if pick == o[0]), None)
+
+        def match(value, opts=options, labels=choices):
+            if value in ("接手", "推迟"):
+                value = "K" if value == "接手" else "s"
+            if value in ("1", "2", "3", "4", "5") and int(value) <= len(labels):
+                value = chr(64 + int(value))
+            return next((o for o in opts if value.upper() == o[0].upper()), None)
+
+        selected = match(pick)
+        while pick and not selected:
+            try:
+                pick = input("未执行。请输入上面的字母，或回车跳过  ").strip()
+            except (KeyboardInterrupt, EOFError):
+                return
+            selected = match(pick)
         if not selected:
             continue
         _, _, kind, value = selected
@@ -210,7 +262,7 @@ def review(r, home):
             else:
                 print("已记录选择，等待原任务确认。")
         else:
-            print("已接手。" if kind == "ack" else "已推迟。")
+            print("已停止本次提醒，任务仍需你处理。" if kind == "ack" else "将在 30 分钟后再提醒。")
 
 
 def main():
@@ -244,8 +296,12 @@ def main():
     if args.op == "listen-cards":
         from cards import listen, preflight
 
-        if args.if_subscribed and not preflight(r, now):
-            return 0
+        if args.if_subscribed:
+            stamp = r.get("card_preflight", {})
+            if stamp.get("state") == "not_subscribed" and 0 <= now - stamp["at"] < 900:
+                return 0
+            if not preflight(r, now):
+                return 0
 
         return listen(r)
     if args.op == "history":
@@ -268,8 +324,19 @@ def main():
             and cfg["flows"]["selection"].get("verify") == "select_file",
             "请先绑定选片续办和核验器",
         )
+        comparison = None
+        if args.share_a is not None or args.share_b is not None:
+            comparison = [args.share_a, args.share_b]
+            require(
+                all(
+                    short(x, 48) and not any(t in x for t in ("/", "\\", "://", "@", "<", ">"))
+                    for x in comparison
+                )
+                and comparison[0].strip() != comparison[1].strip(),
+                "对比摘要需两段不同的短文字，每段最多 48 字，不含路径、链接或账号",
+            )
         event = register(home, args.a, args.b, args.dest, args.title, args.latest)
-        r.ingest([event], now)
+        r.ingest([event], now, comparison=comparison)
         row = next(i for i in r.inbox(now) if i["key"] == event["key"])
         process(r, home, only=row["ref"])
         output({"ref": row["ref"], "title": row["title"], "choices": row["choices"]})
@@ -327,6 +394,9 @@ def main():
                 "unclaimed": sum(not i["ack"] and not i["ongoing"] for i in rows),
                 "processing": sum(i["ongoing"] for i in rows),
                 "flows": list(cfg["flows"]),
+                "input_errors": r.get("input_errors", {}),
+                "feedback": r.get("feedback", {}),
+                "callbacks": r.get("callbacks", {}),
                 "spools": r.get("spools", {}),
                 "card_listener": available(r, now),
                 "feishu_binding_valid": bound,
@@ -342,6 +412,8 @@ def main():
                 "console": r.get("console") if cfg["console"] else None,
                 "sources": list(cfg["sources"]),
                 "routes": cfg["routes"],
+                "urgent_sources": sorted(k for k, v in cfg["sources"].items() if v.get("urgent")),
+                "bark_config_valid": bark_ready() if cfg["routes"].get("urgent") == "bark" else None,
                 "timezone": cfg["timezone"],
                 "windows": cfg["windows"],
                 "focus_until": r.get("focus_until"),
@@ -350,14 +422,55 @@ def main():
         )
     elif args.op in ("cycle", "dispatch"):
         stats = {}
+        errors = {}
         if args.op == "cycle" and cfg["console"]:
             src = cfg["console"]
-            ev, stats = collect(Path(src["path"]).expanduser(), now, src.get("expected"))
+            try:
+                ev, stats = collect(Path(src["path"]).expanduser(), now, src.get("expected"))
+            except (
+                OSError,
+                ValueError,
+                KeyError,
+                TypeError,
+                OverflowError,
+                RecursionError,
+                RuntimeError,
+            ):
+                ev, stats = (
+                    [],
+                    {
+                        "total": len(src.get("expected", [])),
+                        "gaps": max(1, len(src.get("expected", []))),
+                    },
+                )
+                errors["console"] = 1
             if "console" in cfg["flows"]:
                 for item in ev:
                     if item["source"] == "console" and item["state"] == "needs_human":
                         item["state"] = "blocked"
-            r.ingest(ev, now, stats)
+            rejected = r.ingest_feed(ev, now, stats)
+            if rejected:
+                errors["console"] = rejected
+            if errors.get("console"):
+                r.ingest_feed(
+                    [
+                        {
+                            "source": "coverage",
+                            "key": "console-input",
+                            "seq": now,
+                            "state": "needs_human",
+                            "title": "运营台事件未能全部接收",
+                            "action": "检查采集程序和事件版本。",
+                            "impact": "部分状态无法确认。",
+                        }
+                    ],
+                    now,
+                )
+            else:
+                r.ingest_feed(
+                    [{"source": "coverage", "key": "console-input", "seq": now, "state": "resolved"}],
+                    now,
+                )
         steps = []
         early = []
         if args.op == "cycle":
@@ -366,7 +479,32 @@ def main():
 
                 snapshots = {}
                 for source, path in cfg["spools"].items():
-                    items, counts = read_bounded(path, source, now)
+                    try:
+                        items, counts = read_bounded(
+                            path,
+                            source,
+                            now,
+                            include_missed=cfg["sources"][source].get("recheck_missed", False),
+                        )
+                        rejected = r.ingest_feed(items, now)
+                        if rejected:
+                            errors[source] = rejected
+                            counts.update(
+                                status="partial",
+                                accepted=max(0, counts["accepted"] - rejected),
+                                rejected=counts["rejected"] + rejected,
+                            )
+                    except (
+                        ValueError,
+                        TypeError,
+                        KeyError,
+                        RecursionError,
+                        OverflowError,
+                        RuntimeError,
+                        OSError,
+                    ):
+                        errors[source] = 1
+                        counts = {"status": "unavailable", "accepted": 0, "rejected": 1, "expired": 0}
                     snapshots[source] = counts
                     health = {
                         "source": "coverage",
@@ -381,9 +519,11 @@ def main():
                             action="检查原有共享通道及来宾状态。",
                             impact="无法确认是否有正在等待的任务。",
                         )
-                    r.ingest(items + [health], now)
+                    r.ingest_feed([health], now)
                 with r.db:
                     r.set("spools", snapshots)
+            with r.db:
+                r.set("input_errors", errors)
             if args.send:
                 # Dispatch due urgent items before slow workers. Recheck the remaining batches afterwards.
                 now = int(time.time())
@@ -396,9 +536,15 @@ def main():
             refresh_subscription(r, now)
             now = int(time.time())
         sent = early + r.dispatch(now, deliver) if args.send else None
-        if args.op == "cycle":
+        if args.op == "cycle" and args.send:
+            if cfg["sync_feedback"]:
+                from feedback import sync
+
+                sync(r, int(time.time()), limit=2)
             with r.db:
-                r.set("cycle", {"at": now, "send": args.send})
+                r.set(
+                    "cycle", {"at": now, "send": args.send, "fallback": cfg["routes"].get("fallback")}
+                )
         output(
             {
                 "console": stats,

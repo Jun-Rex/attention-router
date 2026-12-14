@@ -84,6 +84,21 @@ def finished(db, row):
     return db.execute("SELECT 1 FROM flows WHERE ref=? AND phase='done'", (ref(row),)).fetchone()
 
 
+def recover(r, now):
+    # Reap only stale, superseded reservations. A stale write still needs
+    # reconciliation, while read-only checks cannot block the next incident.
+    r.db.execute(
+        """UPDATE attempts SET result='unknown'
+        WHERE result='reserved' AND ref IN (SELECT ref FROM flows
+        WHERE phase='closed' AND lease<=?)""",
+        (now,),
+    )
+    r.db.execute("""UPDATE flows SET phase='auto',reason='pending'
+        WHERE phase='uncertain' AND reason='previous_read' AND NOT EXISTS
+        (SELECT 1 FROM attempts a JOIN flows f ON a.ref=f.ref
+        WHERE f.case_id=flows.case_id AND a.result='reserved')""")
+
+
 def register(r, key, now, previous):
     if previous:
         r.db.execute(
@@ -116,14 +131,18 @@ def register(r, key, now, previous):
     )
     repeat = n >= cfg.get("repeat", 3)
     automatic = event["state"] == "blocked" and cfg.get("auto") and not repeat
+    recover(r, now)
     pending = r.db.execute(
-        "SELECT 1 FROM attempts a JOIN flows f ON f.ref=a.ref WHERE f.case_id=? AND a.result='reserved' LIMIT 1",
+        """SELECT a.stage,a.worker,a.result FROM attempts a JOIN flows f ON f.ref=a.ref
+        WHERE f.case_id=? AND (a.result='reserved' OR (f.phase='closed' AND a.result='unknown'
+        AND a.stage!='verify' AND a.worker NOT IN ('triage','recheck')))""",
         (row["id"],),
-    ).fetchone()
+    ).fetchall()
     phase = "auto" if automatic else "human"
     why = "repeat" if repeat else "pending" if automatic else "decision"
     if pending:
-        phase, why = "uncertain", "unconfirmed"
+        safe = all(a["stage"] == "verify" or a["worker"] in ("triage", "recheck") for a in pending)
+        phase, why = "uncertain", "previous_read" if safe and automatic else "unconfirmed"
     r.db.execute(
         "INSERT INTO flows(ref,case_id,opened,phase,reason,repeated,binding) VALUES(?,?,?,?,?,?,?)",
         (ref(row), row["id"], episode, phase, why, n, binding(r.cfg, key[0])),
@@ -182,14 +201,30 @@ def manual(r, f, reason):
         "UPDATE flows SET phase=?,reason=?,step=NULL,lease=0 WHERE ref=?",
         ("uncertain" if uncertain else "human", reason, f["ref"]),
     )
-    if uncertain:
+    if f["after_reply"]:
+        # Only re-open a digest for the follow-up check. Never release a page or fallback.
         r.db.execute("UPDATE cases SET ack=0,snooze=0 WHERE id=?", (f["case_id"],))
-        r.db.execute("DELETE FROM claims WHERE ref=?", (f["ref"],))
+        # If this decision has an editable receipt, update it in place. A worker
+        # failure must never cause a second actionable copy of the same decision.
+        if (
+            r.cfg.get("sync_feedback")
+            and r.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='views'"
+            ).fetchone()
+            and r.db.execute(
+                """SELECT 1 FROM claims JOIN deliveries USING(token,tier)
+            JOIN views ON views.message=deliveries.receipt WHERE claims.ref=? AND deliveries.state='accepted'""",
+                (f["ref"],),
+            ).fetchone()
+        ):
+            return
+        r.db.execute("DELETE FROM claims WHERE ref=? AND tier='digest'", (f["ref"],))
 
 
 def acquire(r, now, only=None):
     with r.db:
         r.db.execute("BEGIN IMMEDIATE")
+        recover(r, now)
         rows = r.db.execute("""SELECT f.*,c.source,c.key,c.payload,c.answer,c.opened AS entered
             FROM flows f JOIN cases c ON c.id=f.case_id AND f.ref=c.id||'.'||c.revision
             WHERE f.phase IN ('auto','resume','verify')
@@ -223,6 +258,8 @@ def acquire(r, now, only=None):
                 manual(r, f, "timed_out")
                 continue
             name = flow["auto"][f["hop"]] if stage == "auto" else flow[stage]
+            if name == "recheck" and stage == "auto" and now < f["entered"] + 60:
+                continue
             step = hashlib.sha256(f"{f['ref']}:{stage}:{f['hop']}:{f['binding']}".encode()).hexdigest()[
                 :32
             ]
@@ -234,6 +271,8 @@ def acquire(r, now, only=None):
                 "UPDATE flows SET step=?,lease=? WHERE ref=?", (step, now + TIMEOUT + 15, f["ref"])
             )
             job = dict(e, ref=f["ref"], step_id=step, stage=stage, answer=f["answer"])
+            if name == "recheck":
+                job["initial_sample"] = int(f["ref"].split(".")[1])
             return name, job
 
 

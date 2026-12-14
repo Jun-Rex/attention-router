@@ -24,6 +24,8 @@ def legacy(path):
 
 def classify(data, path):
     hook, tool = data.get("hook_event_name"), data.get("tool_use_id")
+    if hook == "PermissionRequest":
+        return hook, None
     if hook == "SessionEnd":
         return hook, None
     if hook in ("PostToolUse", "PostToolUseFailure") and bridge.identifier(tool):
@@ -31,7 +33,9 @@ def classify(data, path):
     if hook == "PreToolUse" and data.get("tool_name") in ("AskUserQuestion", "ExitPlanMode"):
         return data["tool_name"], tool if bridge.identifier(tool) else None
     if hook == "Notification" and data.get("notification_type") in bridge.CLAUDE_NOTIFICATIONS:
-        return ("permission" if data["notification_type"] == "permission_prompt" else "form"), None
+        return (
+            "permission" if data["notification_type"] == "permission_prompt" else "form"
+        ), tool if bridge.identifier(tool) else None
     if hook == "Stop":
         old = legacy(path)
         levels = []
@@ -84,7 +88,7 @@ def flush(db, folder):
         db.execute("UPDATE active SET route='closed' WHERE s=? AND k=?", (session, key))
 
 
-def forward(db, folder, session, kind, tool):
+def forward(db, folder, session, kind, tool, *, defer_local=False):
     now = time.time_ns()
     # A form is independent of a pending tool even when it has no tool_use_id.
     form_key = "claude-wait-" + local.digest(json.dumps([session, None, "form"]))[:32]
@@ -131,7 +135,12 @@ def forward(db, folder, session, kind, tool):
         return False
     # Reserve durably before either route, including a process exit during publication.
     db.execute("INSERT OR REPLACE INTO active VALUES(?,?,?,'shared')", (session, key, now))
+    import re
+
+    code = session[:8] if re.fullmatch("[a-f0-9]{64}", session) else local.digest(session)[:8]
     event = {
+        "wait_code": code,
+        "wait_kind": {"AskUserQuestion": "question", "ExitPlanMode": "plan"}.get(kind, kind),
         "source": "vm1",
         "key": key,
         "seq": now,
@@ -146,12 +155,63 @@ def forward(db, folder, session, kind, tool):
         raise OSError
     if result:
         return False
+    if defer_local:
+        # Do not interrupt on the preflight hook. A later Notification can use
+        # the local route if the share was genuinely unavailable.
+        db.execute("DELETE FROM active WHERE s=? AND k=?", (session, key))
+        return False
     if kind == "form":
         # No local delivery for forms. Only a confirmed miss may release the reservation.
         db.execute("DELETE FROM active WHERE s=? AND k=?", (session, key))
         raise OSError
     db.execute("UPDATE active SET route='local' WHERE s=? AND k=?", (session, key))
     return local.claim(session, tool, kind)
+
+
+def correlate(db, folder, session, data, kind, tool):
+    # PermissionRequest has no request id. Keep only one-way digests in the guest.
+    # Match only a unique request; never close every wait in a parallel session.
+    now = time.time_ns()
+    db.execute("CREATE TABLE IF NOT EXISTS permissions(s,k,at,id PRIMARY KEY)")
+    db.execute("DELETE FROM permissions WHERE at<=?", (now - 900_000_000_000,))
+    if kind == "SessionEnd":
+        db.execute("DELETE FROM permissions WHERE s=?", (session,))
+    if kind == "PermissionRequest" or kind in ("PostToolUse", "PostToolUseFailure"):
+        if (
+            data.get("tool_name") not in ("AskUserQuestion", "ExitPlanMode")
+            and data.get("tool_input") is not None
+        ):
+            match = local.digest(
+                json.dumps([session, data.get("tool_name"), data["tool_input"]], sort_keys=True)
+            )
+            if kind == "PermissionRequest":
+                token = local.digest(match + str(now))
+                db.execute("INSERT INTO permissions VALUES(?,?,?,?)", (session, match, now, token))
+                # Pair the wait with the later tool result even if a second
+                # independent permission arrives before Notification.
+                return forward(db, folder, session, "permission", token, defer_local=True)
+            rows = db.execute(
+                "SELECT id FROM permissions WHERE s=? AND k=?", (session, match)
+            ).fetchall()
+            if len(rows) == 1:
+                forward(db, folder, session, kind, rows[0][0])
+                db.execute("DELETE FROM permissions WHERE id=?", rows[0])
+        if kind == "PermissionRequest":
+            return False
+        if data.get("tool_name") not in ("AskUserQuestion", "ExitPlanMode"):
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='active'").fetchone():
+                return False
+            key = "claude-wait-" + local.digest(json.dumps([session, tool]))[:32]
+            if not db.execute("SELECT 1 FROM active WHERE s=? AND k=?", (session, key)).fetchone():
+                flush(db, folder)
+                return False
+    if kind == "permission" and not tool:
+        rows = db.execute(
+            "SELECT id FROM permissions WHERE s=? AND at>=?", (session, now - 90_000_000_000)
+        ).fetchall()
+        if len(rows) == 1:
+            tool = rows[0][0]
+    return forward(db, folder, session, kind, tool)
 
 
 def main():
@@ -172,7 +232,12 @@ def main():
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         with closing(sqlite3.connect(root / "forward.sqlite3", isolation_level=None)) as db:
-            fallback = forward(db, folder, session, kind, tool)
+            pending = root / "permissions.pending"
+            if kind == "PermissionRequest":
+                pending.touch(mode=0o600)
+            fallback = correlate(db, folder, session, data, kind, tool)
+            if not db.execute("SELECT 1 FROM permissions LIMIT 1").fetchone():
+                pending.unlink(missing_ok=True)
     finally:
         os.close(fd)
     if fallback:

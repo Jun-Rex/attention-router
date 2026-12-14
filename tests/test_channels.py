@@ -74,6 +74,7 @@ class Channels(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
             path = Path(temp) / "fixture.json"
             path.write_text(json.dumps({"endpoint": BARK["ATTENTION_BARK_ENDPOINT"]}))
+            path.chmod(0o600)
             os.environ["ATTENTION_BARK_CONFIG"] = str(path)
             self.queue((200, {"code": 200}))
             self.assertEqual(channels.send("bark", TOKEN, "标题", "内容")["state"], "accepted")

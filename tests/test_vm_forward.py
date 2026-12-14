@@ -161,6 +161,26 @@ class Forward(unittest.TestCase):
         self.assertEqual(self.status(), ["needs_human", "needs_human"])
         self.assertFalse(self.messages())
 
+    def test_two_permissions_share_no_plaintext_and_close_separately(self):
+        self.folder.mkdir(mode=0o700)
+        trigger = dict(PRE, hook_event_name="PermissionRequest", tool_name="Edit")
+        trigger.pop("tool_use_id")
+        second = dict(trigger, tool_input={"text": "PRIVATE-two"})
+        flag = self.home / ".local/state/attention-router-vm/permissions.pending"
+        self.call(trigger)
+        self.call(second)
+        self.call(NOTIFY)
+        self.assertTrue(flag.exists())
+        self.assertEqual(self.status(), ["needs_human"] * 2)
+        self.call(dict(POST, tool_name="Read"))
+        self.assertEqual(self.status(), ["needs_human"] * 2)
+        self.call(dict(second, hook_event_name="PostToolUse", tool_use_id="PRIVATE-B"))
+        self.assertEqual(self.status(), ["needs_human", "resolved"])
+        self.call(dict(trigger, hook_event_name="PostToolUseFailure", tool_use_id="PRIVATE-A"))
+        self.assertEqual(self.status(), ["resolved", "resolved"])
+        self.assertFalse(flag.exists())
+        self.assertFalse(self.messages())
+
     def test_parallel_scope_and_replay(self):
         self.folder.mkdir(mode=0o700)
         self.call(PRE)
@@ -228,7 +248,12 @@ class Forward(unittest.TestCase):
             previous = json.loads(snapshot.read_bytes())
             guest.bridge.spool(
                 self.folder,
-                {"source": "vm1", "key": previous["key"], "state": "resolved", "seq": previous["seq"] + 1},
+                {
+                    "source": "vm1",
+                    "key": previous["key"],
+                    "state": "resolved",
+                    "seq": previous["seq"] + 1,
+                },
             )
             db.execute("UPDATE active SET route='closed'")
             with (

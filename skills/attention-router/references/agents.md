@@ -42,6 +42,12 @@
 }
 ```
 
+## 定位和错过的等待
+
+中心仅接收会话摘要的前八位十六进制短码 `wait_code` 和固定类别 `wait_kind`。在本机用 `attention inbox` 查 Codex 会话名。来宾可安装 `scripts/locator.py` 为可执行文件 `~/.local/bin/attention-locate`，再带短码查询本地项目和会话片段。只有唯一匹配才展示，不上传标题和会话原文。
+
+来源按需启用 `recheck_missed: true`。带短码且从未投递的等待失效后，保留最多 12 小时的回原任务核实提示。它不给审批选项，不升级为紧急提醒，已撤回、已接手或已经提醒过的旧等待不重复提醒。
+
 ## 已有 Bark 的来宾怎样并入同一收件箱
 
 仅适合本人已启用下文所述兼容 Bark 处理器的来宾。把同版 `vm_forward.py`、`vm_filter.py`、`agent_bridge.py` 放在同一个受信任的来宾目录。脚本固定用来源 `vm1`，宿主按上面的配置读取同一个私有目录。其他来宾另分来源和目录，不能共用同一标识。目录里只放事件快照，不放渠道配置、数据库或可执行文件。
@@ -56,6 +62,7 @@ python3 -I -B /trusted/vm_forward.py /trusted/bark_notify.py /private/AttentionE
 |---|---|
 | PreToolUse | 匹配 `^(AskUserQuestion\|ExitPlanMode)$`，按会话和工具编号去重 |
 | PostToolUse、PostToolUseFailure | 同样匹配，撤回对应编号，撤回写入失败时留待后续事件再试 |
+| PermissionRequest | 仅在来宾保存工具和参数摘要，不返回权限决定。一般工具的 PostToolUse 和 PostToolUseFailure 可在存在 `~/.local/state/attention-router-vm/permissions.pending` 时调用同一个处理器。只撤回唯一匹配项，多个相同请求不猜测对应关系 |
 | Notification | 权限请求短期合并，独立表单单列。无请求号的通知不能靠其他工具结束证明已处理 |
 | Stop | 只复用原处理器已核实的阻塞判断，普通结束不通知 |
 | SessionEnd | 撤回同会话等待，接下来 15 秒抑制乱序事件，此时立即恢复同一会话也可能略过新请求 |

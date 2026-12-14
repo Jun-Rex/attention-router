@@ -1,0 +1,30 @@
+services:
+  watch:
+    image: python:3.13-alpine
+    pull_policy: never
+    user: "${WATCH_UID:?set WATCH_UID}:${WATCH_GID:?set WATCH_GID}"
+    command: ["python3", "-I", "-B", "/app/nas_watch.py", "run"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 64m
+    pids_limit: 16
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=1m,mode=1777
+    volumes:
+      - ./app:/app:ro
+      - ./inbox:/inbox:ro
+      - ./secret:/secret:ro
+      - ./state:/state:rw
+    healthcheck:
+      test: ["CMD", "python3", "-I", "-B", "/app/nas_watch.py", "health"]
+      interval: 30s
+      timeout: 8s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: 1m
+        max-file: "2"

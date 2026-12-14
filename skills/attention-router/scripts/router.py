@@ -22,6 +22,8 @@ FIELDS = {
     "expires",
     "choices",
     "recommend",
+    "wait_code",
+    "wait_kind",
 }
 DEFAULTS = {
     "timezone": "Asia/Taipei",
@@ -34,6 +36,7 @@ DEFAULTS = {
     "spools": {},
     "bark_config": None,
     "prefer_cards": False,
+    "sync_feedback": False,
 }
 # Only operator-authored public labels and counts may reach external channels.
 CHANNELS = {"mac", "bark", "feishu", "feishu_card", "feishu_reply"}
@@ -56,15 +59,19 @@ def configure(raw):
     require(isinstance(raw, dict) and set(raw) <= set(DEFAULTS), "配置字段不合法")
     cfg = {**DEFAULTS, **raw}
     require(type(cfg["prefer_cards"]) is bool, "卡片优先设置不合法")
+    require(type(cfg["sync_feedback"]) is bool, "原消息状态更新配置错误")
     cfg["tz"] = ZoneInfo(cfg["timezone"])
     require(isinstance(cfg["windows"], list) and cfg["windows"], "需要汇总时刻")
     cfg["times"] = sorted({dt.datetime.strptime(t, "%H:%M").time() for t in cfg["windows"]})
     require(isinstance(cfg["routes"], dict), "routes 应为对象")
     for tier, channel in cfg["routes"].items():
         require(
-            tier in ("urgent", "digest")
-            and channel in CHANNELS
-            and (channel != "bark" or tier == "urgent"),
+            (
+                tier in ("urgent", "digest")
+                and channel in CHANNELS
+                and (channel != "bark" or tier == "urgent")
+            )
+            or (tier == "fallback" and channel == "mac" and cfg["routes"].get("urgent") == "bark"),
             "通知渠道与等级不匹配",
         )
     require(isinstance(cfg["sources"], dict), "sources 应为对象")
@@ -72,13 +79,15 @@ def configure(raw):
         require(
             valid_id(k)
             and isinstance(v, dict)
-            and set(v) <= {"label", "urgent", "card_public", "batch_after", "allow_ab"}
+            and set(v)
+            <= {"label", "urgent", "card_public", "batch_after", "allow_ab", "recheck_missed"}
             and type(v.get("card_public", False)) is bool
             and type(v.get("allow_ab", False)) is bool
             and (k == "selection" or not v.get("allow_ab"))
             and type(v.get("batch_after", 120)) is int
             and 60 <= v.get("batch_after", 120) <= 86400
             and short(v.get("label"), 32)
+            and type(v.get("recheck_missed", False)) is bool
             and type(v.get("urgent", False)) is bool,
             "来源配置须含简短公开名称，可选 urgent 布尔值",
         )
@@ -127,6 +136,15 @@ def validate(event):
         and ("expires" not in event or len(dates) < 2 or dates[-1] > dates[-2]),
         "使用秒级时间，预期回报不晚于最迟提醒，失效时间须更晚",
     )
+    if "wait_code" in event or "wait_kind" in event:
+        require(
+            state == "needs_human"
+            and isinstance(event.get("wait_code"), str)
+            and re.fullmatch("[0-9a-f]{8}", event["wait_code"])
+            and event.get("wait_kind")
+            in ("question", "plan", "permission", "form", "blocked", "input"),
+            "等待会话标识或类型错误",
+        )
     choices = event.get("choices")
     if "choices" in event or "recommend" in event:
         require(
@@ -152,6 +170,9 @@ CREATE TABLE IF NOT EXISTS deliveries (
 CREATE TABLE IF NOT EXISTS claims (
   ref TEXT, tier TEXT, token TEXT, PRIMARY KEY(ref,tier)
 );
+CREATE TABLE IF NOT EXISTS comparisons (
+  ref TEXT PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT);
 """
 
@@ -172,7 +193,7 @@ class Router:
     def set(self, key, value):
         self.db.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (key, json.dumps(value)))
 
-    def ingest(self, events, now, snapshot=None):
+    def ingest(self, events, now, snapshot=None, *, comparison=None):
         counts = {"changed": 0, "refreshed": 0, "duplicate": 0, "stale": 0, "observed": 0}
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -205,7 +226,7 @@ class Router:
                             "choices" in e, "不能用普通等待覆盖已登记的选项。请核对来源或撤回旧问题"
                         )
                     # Changes to incidental text or freshness alone cannot reset an acknowledgement.
-                    stable = ("state", "action", "choices", "expect_by")
+                    stable = ("state", "action", "choices", "expect_by", "wait_code", "wait_kind")
                     if old.get("choices"):
                         stable += ("title", "impact", "recommend", "expires", "latest")
                     earlier = e.get("latest", float("inf")) < old.get("latest", float("inf"))
@@ -227,11 +248,49 @@ class Router:
                     (*key, e["seq"], e["seq"], data, now),
                 )
                 register(self, key, now, row)
+                if comparison is not None:
+                    require(
+                        e["source"] == "selection"
+                        and e.get("choices") == ["A", "B"]
+                        and not row
+                        and isinstance(comparison, (tuple, list))
+                        and len(comparison) == 2
+                        and all(
+                            short(x, 48) and not any(t in x for t in ("/", "\\", "@", "<", ">"))
+                            for x in comparison
+                        )
+                        and comparison[0].strip() != comparison[1].strip(),
+                        "请提供两段不同的授权摘要",
+                    )
+                    self.db.execute(
+                        "INSERT INTO comparisons VALUES(?,?,?)",
+                        (
+                            f"{self.db.execute('SELECT id FROM cases WHERE source=? AND key=?', key).fetchone()[0]}.{e['seq']}",
+                            *comparison,
+                        ),
+                    )
                 counts["changed"] += 1
             if snapshot is not None:
                 self.set("console", snapshot)
             self.set("last_ingest", now)
         return counts
+
+    def ingest_feed(self, events, now, snapshot=None):
+        """Trusted collector only. One corrupt item cannot cancel other sources or pages."""
+        try:
+            self.ingest(events, now, snapshot)
+            return 0
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            bad = 0
+            for event in events:
+                try:
+                    self.ingest([event], now)
+                except (ValueError, TypeError, OverflowError, RecursionError):
+                    bad += 1
+            if snapshot is not None:
+                with self.db:
+                    self.set("console", snapshot)
+            return bad
 
     def slots(self, now):
         tz = self.cfg["tz"]
@@ -252,17 +311,20 @@ class Router:
                 return "feishu_card"
         return name
 
-    def inbox(self, now):
+    def inbox(self, now, *, reservation=None):
         slot, next_slot = self.slots(now)
         focus = self.get("focus_until", 0)
         history = {
-            (r["ref"], r["tier"]): r["state"]
+            (r["ref"], r["tier"]): r
             for r in self.db.execute(
-                "SELECT ref,tier,state FROM claims JOIN deliveries USING(token,tier)"
+                "SELECT ref,tier,state,at,channel,reason,token FROM claims JOIN deliveries USING(token,tier) JOIN cases ON ref=cases.id||'.'||cases.revision"
             )
+            if r["token"] != reservation
         }
         items = []
-        for row in self.db.execute("SELECT * FROM cases"):
+        for row in self.db.execute(
+            "SELECT * FROM cases WHERE json_extract(payload,'$.state') != 'resolved'"
+        ):
             e = json.loads(row["payload"])
             if e["state"] == "resolved":
                 continue
@@ -273,13 +335,48 @@ class Router:
             from workflow import presentation
 
             info = presentation(self, row, e, now)
-            if info is None:
-                continue
             trusted = self.cfg["sources"].get(e["source"], {})
+            if info is None:
+                # An unseen, expired wait is evidence of a gap, never a live approval request.
+                expiry = e.get("expires", 0)
+                if not (
+                    trusted.get("recheck_missed")
+                    and e["state"] == "needs_human"
+                    and e.get("wait_code")
+                    and not row["ack"]
+                    and not row["answer"]
+                    and expiry <= now < expiry + 43200
+                    and expiry
+                    and not e.get("choices")
+                    and not e.get("latest")
+                    and (ref, "urgent") not in history
+                    and ((ref, "digest") not in history or history[ref, "digest"]["at"] >= expiry)
+                ):
+                    continue
+                e.update(
+                    title="上次等待已过期，状态未确认",
+                    action="回原会话核实是否还需要你处理。",
+                    impact="该提醒不代表审批仍有效。",
+                    missed=True,
+                )
+                info = {"ongoing": False, "escalated": True}
+            if e["source"] == "selection" and e.get("choices") == ["A", "B"]:
+                notes = self.db.execute("SELECT a,b FROM comparisons WHERE ref=?", (ref,)).fetchone()
+                if notes:
+                    e["comparison"] = list(notes)
+            # A verification failure after an answer is a new request to check
+            # the result, not a reason to repeat the original deadline alert.
+            followup = info.get("phase") == "uncertain" and row["answer"] is not None
+            if followup or (info.get("phase") == "uncertain" and now >= e.get("expires", float("inf"))):
+                e.pop("latest", None)
             latest = e.get("latest")
             can_page = trusted.get("urgent") and self.cfg["routes"].get("urgent")
             urgent = latest is not None and latest <= now + 60 and can_page
             tier = None
+            # A short-lived observation is not a deadline. Only explicit, authorized
+            # deadlines which would miss the next useful digest bring a digest forward.
+            timed = bool(latest and can_page)
+            ahead = timed and latest <= next_slot + 900 and now >= max(row["opened"], due) + 120
             if info["ongoing"]:
                 why = "正在自动处理"
             elif row["ack"]:
@@ -297,25 +394,49 @@ class Router:
                 why = "专注中"
             elif latest and can_page and latest <= now + 900 and not row["snooze"]:
                 why = "临近最迟提醒，合并为一次"
+            elif (
+                "batch_after" in trusted
+                and e.get("wait_code")
+                and not e.get("missed")
+                and now < max(row["opened"], due) + trusted["batch_after"]
+            ):
+                why = "等待原会话回应"
+            elif ahead:
+                tier, why = "digest", "等下次汇总将错过处理时间"
             elif info["escalated"] or (
                 "batch_after" in trusted and now >= max(row["opened"], due) + trusted["batch_after"]
             ):
                 tier, why = (
                     "digest",
-                    "重复发生，转本人核实"
+                    "上次等待已过期，需核实"
+                    if e.get("missed")
+                    else "重复发生，转本人核实"
                     if info.get("reason_code") == "repeat"
                     else "自动处理未能确认结果"
                     if info["escalated"]
                     else "等待已超过观察期",
                 )
-            elif row["snooze"] or (max(due, row["opened"]) <= slot and now - slot < 900):
+            elif row["snooze"] or (max(due, row["opened"]) <= slot):
                 tier, why = "digest", "已到汇总或约定提醒时间"
             else:
                 why = "等待约定时间" if latest and latest < next_slot else "等下次汇总"
-            if tier == "digest" and (ref, "urgent") in history:
-                why, tier = "已有紧急投递记录 " + history[ref, "urgent"], None
+            prior = history.get((ref, "urgent"))
+            if tier == "digest" and prior and not followup:
+                why, tier = "已有紧急投递记录 " + prior["state"], None
+            if (
+                tier == "urgent"
+                and prior
+                and prior["channel"] == "bark"
+                and self.cfg["routes"].get("fallback") == "mac"
+                and prior["reason"] != "superseded"
+                and (
+                    prior["state"] == "failed"
+                    or (prior["state"] == "unknown" and now >= prior["at"] + 60)
+                )
+            ):
+                tier, why = "fallback", "Bark 拒绝" if prior["state"] == "failed" else "Bark 回执未确认"
             if tier and (ref, tier) in history:
-                why, tier = "已有投递记录 " + history[ref, tier], None
+                why, tier = "已有投递记录 " + history[ref, tier]["state"], None
             channel = self.channel(tier, now) if trusted else None
             if latest and not can_page:
                 why += "，未开紧急通道"
@@ -327,6 +448,13 @@ class Router:
                     ref=ref,
                     seq=row["seq"],
                     reason=why,
+                    priority=(
+                        "P0"
+                        if urgent
+                        else "P1"
+                        if timed or "batch_after" in trusted or info["escalated"]
+                        else "P2"
+                    ),
                     tier=tier,
                     channel=channel,
                     ack=bool(row["ack"]),
@@ -338,7 +466,15 @@ class Router:
             )
         return sorted(
             items,
-            key=lambda r: (r["ack"], r["snooze"] > now, r.get("latest", float("inf")), r["opened"]),
+            key=lambda r: (
+                r["ack"],
+                r["snooze"] > now,
+                r["priority"],
+                bool(r.get("missed")),
+                min(r.get("latest", float("inf")), r.get("expires", float("inf"))),
+                r["opened"],
+                r["ref"],
+            ),
         )
 
     def act(self, ref, kind, now, value=None):
@@ -387,21 +523,76 @@ class Router:
         else:
             raise ValueError("未知操作")
 
-    def plan(self, now):
+    def plan(self, now, *, reservation=None, refs=None):
         groups = {}
-        for item in self.inbox(now):
+        for item in self.inbox(now, reservation=reservation):
+            if refs is not None and item["ref"] not in refs:
+                continue
             if item["tier"] and item["channel"]:
                 groups.setdefault((item["tier"], item["channel"]), []).append(item)
         for (tier, channel), items in sorted(groups.items(), reverse=True):
-            refs = [item["ref"] for item in items]
+            # Claim only what fits on the device. The next cycle picks up the rest.
+            limit = {"feishu_card": 3, "feishu_reply": 5}.get(channel)
+            more = max(0, len(items) - limit) if limit else 0
+            items = items[:limit]
+            batch_refs = [item["ref"] for item in items]
             names = list(dict.fromkeys(self.cfg["sources"][i["source"]]["label"] for i in items))
-            title = ("现在需要你" if tier == "urgent" else "待你处理") + f" · {len(items)} 项"
+            title = ("现在需要你" if tier != "digest" else "待你处理") + f" · {len(items)} 项"
             body = "、".join(names[:3]) + "。在本机说“查看我的待办”或运行 attention inbox。"
-            yield {"tier": tier, "channel": channel, "refs": refs, "title": title, "body": body}
+            if channel == "bark" or tier == "fallback":
+                labels = [self.cfg["sources"][i["source"]]["label"] + " " + i["ref"] for i in items[:3]]
+                if tier == "fallback":
+                    title = "紧急提醒 · Bark 未确认送达"
+                has_chat = all(
+                    i["source"] == "selection"
+                    and self.cfg["sources"][i["source"]].get("allow_ab")
+                    and i.get("comparison")
+                    and self.db.execute(
+                        """SELECT 1 FROM claims JOIN deliveries USING(token,tier)
+                    WHERE ref=? AND tier='digest' AND channel IN ('feishu_card','feishu_reply') AND state='accepted' AND at>?""",
+                        (i["ref"], now - 604800),
+                    ).fetchone()
+                    for i in items
+                )
+                body = "、".join(labels) + (
+                    "。去飞书，按编号选版。" if has_chat else "。回电脑，打开本机收件箱查看。"
+                )
+                if channel == "bark":
+                    title = f"已到处理时间 · {len(items)} 项"
+            yield {
+                "tier": tier,
+                "channel": channel,
+                "refs": batch_refs,
+                "title": title,
+                "body": body,
+                "more": more,
+            }
+
+    def _send_notice(self, sender, batch, token, now):
+        # Read a fresh snapshot after claiming. Do not hold a write lock over the network.
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            refs = {row[0] for row in self.db.execute("SELECT ref FROM claims WHERE token=?", (token,))}
+            fresh = next(
+                (
+                    b
+                    for b in self.plan(now, reservation=token, refs=refs)
+                    if b["tier"] == batch["tier"] and b["channel"] == batch["channel"]
+                ),
+                None,
+            )
+            active = set(fresh["refs"]) if fresh else set()
+            self.db.executemany(
+                "DELETE FROM claims WHERE ref=? AND token=?", [(ref, token) for ref in refs - active]
+            )
+        if not fresh:
+            return {"state": "failed", "reason": "superseded"}
+        batch.update(fresh)
+        return sender(batch["channel"], token, batch["title"], batch["body"])
 
     def _send_active(self, fn, batch, token, now):
         items = [
-            dict(e, tier=batch["tier"])
+            dict(e, tier=batch["tier"], more=batch.get("more", 0))
             for e in self.inbox(now)
             if e["ref"] in batch["refs"] and not e["ack"] and not e["ongoing"] and e["snooze"] <= now
         ]
@@ -411,6 +602,9 @@ class Router:
         # Reserve one batch at a time. A crash after reservation leaves unknown, never an automatic replay.
         results = []
         base, started = now, time.monotonic()
+        if "urgent" in tiers and self.cfg["routes"].get("fallback") and "fallback" not in tiers:
+            pos = tiers.index("urgent") + 1
+            tiers = (*tiers[:pos], "fallback", *tiers[pos:])
         for tier in tiers:
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
@@ -442,7 +636,7 @@ class Router:
                     if self.channel(tier, now) == "feishu_card" or replies_ready:
                         # This exact reason is set before the sender runs. Never replay a send attempt.
                         self.db.execute("""DELETE FROM claims WHERE tier='digest' AND token IN
-                            (SELECT token FROM deliveries WHERE state='failed' AND reason='cards_offline'
+                            (SELECT token FROM deliveries WHERE state='failed' AND reason IN ('cards_offline','cards_preflight')
                             AND channel IN ('feishu_card','feishu_reply'))""")
                 batch = next((x for x in self.plan(now) if x["tier"] == tier), None)
                 if not batch:
@@ -469,7 +663,7 @@ class Router:
                     automatic
                     and batch["channel"] == "feishu_card"
                     and result["state"] == "failed"
-                    and result["reason"] in ("cards_offline", "cards_invalid")
+                    and result["reason"] in ("cards_offline", "cards_invalid", "cards_preflight")
                     and feishu_reply.available(self, now)
                 ):
                     # Only a definite non-send may switch format under the same reservation.
@@ -481,7 +675,7 @@ class Router:
                         )
                     result = self._send_active(feishu_reply.send_batch, batch, token, now)
             else:
-                result = sender(batch["channel"], token, batch["title"], batch["body"])
+                result = self._send_notice(sender, batch, token, base + int(time.monotonic() - started))
             with self.db:
                 self.db.execute(
                     "UPDATE deliveries SET state=?,reason=?,receipt=? WHERE token=?",
