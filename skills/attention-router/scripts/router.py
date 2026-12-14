@@ -8,6 +8,8 @@ import time
 import uuid
 from zoneinfo import ZoneInfo
 
+import destinations
+import handoff
 import operations
 
 ID = re.compile(r"[A-Za-z0-9_.:-]{1,96}")
@@ -116,6 +118,7 @@ def configure(raw):
     from workflow import check_config
 
     check_config(cfg)
+    require("returns" not in cfg["flows"], "退回任务不能绑定通用执行流程")
     return cfg
 
 
@@ -186,9 +189,10 @@ class Router:
         self.cfg = cfg
         self.db = sqlite3.connect(path, timeout=8)
         self.db.row_factory = sqlite3.Row
+        self.db_file = self.db.execute("PRAGMA database_list").fetchone()[2]
         from workflow import FLOW_SCHEMA
 
-        self.db.executescript(SCHEMA + FLOW_SCHEMA + operations.SCHEMA)
+        self.db.executescript(SCHEMA + FLOW_SCHEMA + operations.SCHEMA + handoff.SCHEMA)
 
     @property
     def track(self):
@@ -201,12 +205,16 @@ class Router:
     def set(self, key, value):
         self.db.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (key, json.dumps(value)))
 
-    def ingest(self, events, now, snapshot=None, *, comparison=None, sampled=False):
+    def ingest(self, events, now, snapshot=None, *, comparison=None, sampled=False, ticket=None):
         counts = {"changed": 0, "refreshed": 0, "duplicate": 0, "stale": 0, "observed": 0}
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             for e in events:
                 validate(e)
+                require(
+                    (e["source"] == "returns") == (ticket is not None),
+                    "退回任务请通过 return 和 confirm 操作",
+                )
                 if e["state"] == "observed":
                     # Observations have no authority over an open decision or lease.
                     counts["observed"] += 1
@@ -217,6 +225,8 @@ class Router:
                 if row and e["seq"] <= row["seq"]:
                     if e["seq"] == row["seq"]:
                         require(row["payload"] == data, "同一版本出现冲突，请核对来源")
+                        if ticket is not None:
+                            handoff.register(self, e, ticket, row, now, duplicate=True)
                         counts["duplicate"] += 1
                         if self.track and not sampled and e["state"] in ("blocked", "needs_human"):
                             self.db.execute(
@@ -245,7 +255,8 @@ class Router:
                         stable += ("title", "impact", "recommend", "expires", "latest")
                     earlier = e.get("latest", float("inf")) < old.get("latest", float("inf"))
                     if (
-                        not earlier
+                        ticket is None
+                        and not earlier
                         and not finished(self.db, row)
                         and all(old.get(k) == e.get(k) for k in stable)
                         and now < old.get("expires", float("inf"))
@@ -267,6 +278,22 @@ class Router:
                     (*key, e["seq"], e["seq"], data, now),
                 )
                 register(self, key, now, row)
+                if row and old["state"] != "resolved" and ticket is None:
+                    handoff.log(
+                        self,
+                        f"{row['id']}.{row['revision']}",
+                        now,
+                        "来源撤回" if e["state"] == "resolved" else "被新版本替代",
+                    )
+                if e["state"] != "resolved":
+                    current = self.db.execute(
+                        "SELECT id FROM cases WHERE source=? AND key=?", key
+                    ).fetchone()[0]
+                    handoff.log(
+                        self, f"{current}.{e['seq']}", now, "登记", e["source"] + " / " + e["state"]
+                    )
+                if ticket is not None:
+                    handoff.register(self, e, ticket, row, now)
                 if self.track:
                     operations.received(self, row, e, now)
                 if comparison is not None:
@@ -325,6 +352,8 @@ class Router:
 
     def channel(self, tier, now):
         name = self.cfg["routes"].get(tier)
+        if not destinations.enabled(self, name):
+            return None
         if tier == "digest" and name == "feishu_reply" and self.cfg.get("prefer_cards"):
             from cards import preferred
 
@@ -355,7 +384,8 @@ class Router:
             ref = f"{row['id']}.{row['revision']}"
             from workflow import presentation
 
-            info = presentation(self, row, e, now)
+            is_return = e["source"] == "returns"
+            info = handoff.present(self, ref, now) if is_return else presentation(self, row, e, now)
             trusted = self.cfg["sources"].get(e["source"], {})
             if info is None:
                 # An unseen, expired wait is evidence of a gap, never a live approval request.
@@ -391,7 +421,15 @@ class Router:
             if followup or (info.get("phase") == "uncertain" and now >= e.get("expires", float("inf"))):
                 e.pop("latest", None)
             latest = e.get("latest")
-            can_page = trusted.get("urgent") and self.cfg["routes"].get("urgent")
+            prior = history.get((ref, "urgent"))
+            # An existing Bark attempt still owns this version. Switching off new
+            # sends must not suppress an independent, already configured Mac fallback.
+            pending_bark = (
+                prior is not None
+                and prior["channel"] == "bark"
+                and self.cfg["routes"].get("urgent") == "bark"
+            )
+            can_page = trusted.get("urgent") and (pending_bark or self.channel("urgent", now))
             urgent = latest is not None and latest <= now + 60 and can_page
             tier = None
             # A short-lived observation is not a deadline. Only explicit, authorized
@@ -399,7 +437,7 @@ class Router:
             timed = bool(latest and can_page)
             ahead = timed and latest <= next_slot + 900 and now >= max(row["opened"], due) + 120
             if info["ongoing"]:
-                why = "正在自动处理"
+                why = handoff.LABELS[info["phase"]] if is_return else "正在自动处理"
             elif row["ack"]:
                 why = "已接手，等来源确认"
             elif row["snooze"] > now:
@@ -415,6 +453,8 @@ class Router:
                 why = "专注中"
             elif latest and can_page and latest <= now + 900 and not row["snooze"]:
                 why = "临近最迟提醒，合并为一次"
+            elif is_return:
+                tier, why = "digest", handoff.LABELS[info["phase"]]
             elif (
                 "batch_after" in trusted
                 and e.get("wait_code")
@@ -441,7 +481,6 @@ class Router:
                 tier, why = "digest", "已到汇总或约定提醒时间"
             else:
                 why = "等待约定时间" if latest and latest < next_slot else "等下次汇总"
-            prior = history.get((ref, "urgent"))
             if tier == "digest" and prior and not followup:
                 why, tier = "已有紧急投递记录 " + prior["state"], None
             if (
@@ -462,7 +501,7 @@ class Router:
             if latest and not can_page:
                 why += "，未开紧急通道"
             if tier and not channel and "仅收件箱" not in why:
-                why += "，仅收件箱"
+                why += "，目的地未开启或绑定已变更，仅收件箱"
             items.append(
                 dict(
                     e,
@@ -510,6 +549,18 @@ class Router:
         require(
             not case["ongoing"] or (kind == "reply" and case.get("answer") == value),
             "自动处理中，等待结果",
+        )
+        handoff.log(
+            self,
+            ref,
+            now,
+            {"ack": "本人接手", "reply": "本人选择", "snooze": "推迟至", "retry": "请求重投"}.get(
+                kind, "操作"
+            ),
+            str(value)
+            if kind == "snooze"
+            or (kind == "reply" and case["source"] == "selection" and value in ("A", "B"))
+            else "",
         )
         if self.track and kind in ("ack", "reply", "snooze"):
             self.db.execute(
@@ -638,6 +689,7 @@ class Router:
                 automatic = (
                     tier == "digest"
                     and self.cfg["routes"].get(tier) == "feishu_reply"
+                    and destinations.enabled(self, "feishu")
                     and self.cfg["prefer_cards"]
                 )
                 if automatic:
@@ -673,6 +725,9 @@ class Router:
                     "INSERT INTO deliveries VALUES(?,?,?,?,?,?,?)",
                     (token, now, tier, batch["channel"], "unknown", "reserved", None),
                 )
+                for item in self.inbox(now):
+                    if item["ref"] in batch["refs"]:
+                        handoff.log(self, item["ref"], now, "触发原因", item["reason"])
                 if self.track:
                     self.db.executemany(
                         "UPDATE ops_decisions SET attempted=1 WHERE ref=?",
@@ -707,6 +762,16 @@ class Router:
             else:
                 result = self._send_notice(sender, batch, token, base + int(time.monotonic() - started))
             with self.db:
+                for claimed in self.db.execute(
+                    "SELECT ref FROM claims WHERE token=?", (token,)
+                ).fetchall():
+                    handoff.log(
+                        self,
+                        claimed["ref"],
+                        base + int(time.monotonic() - started),
+                        "投递回执",
+                        " / ".join((tier, batch["channel"], result["state"], result["reason"])),
+                    )
                 self.db.execute(
                     "UPDATE deliveries SET state=?,reason=?,receipt=? WHERE token=?",
                     (result["state"], result["reason"], result.get("receipt"), token),

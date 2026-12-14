@@ -132,7 +132,9 @@ def evaluate(home, now, send):
         temp.replace(path)
 
     if send:
-        if due:
+        from destinations import mac_guard_enabled
+
+        if due and mac_guard_enabled(home):
             # Reserve before calling the system. After an interrupted submission never auto-retry.
             key = due + "_alert"
             summary[key] = "reserved"

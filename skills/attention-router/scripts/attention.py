@@ -13,6 +13,8 @@ import uuid
 from pathlib import Path
 from zoneinfo import ZoneInfoNotFoundError
 
+import destinations
+import handoff
 from channels import bark_ready, send
 from console_source import collect
 from router import Router, configure, require, short
@@ -95,6 +97,44 @@ def parse():
     cmd.add_argument("--minutes", type=int, required=True, help="含宽限的预期耗时")
     cmd.add_argument("--latest", type=int, help="最迟提醒的 Unix 秒，不早于预期回报时间")
     cmd.add_argument("command", nargs=argparse.REMAINDER, help="-- 可执行文件 参数")
+    cmd = commands.add_parser("recommend", help="离线检查项目入口，推荐规则，不写配置")
+    cmd.add_argument("path", type=Path, nargs="?", default=Path.cwd())
+    cmd.add_argument("--json", action="store_true")
+    cmd = commands.add_parser("why", help="解释一次提醒的依据、动作与回执")
+    cmd.add_argument("ref")
+    cmd.add_argument("--json", action="store_true")
+    cmd = commands.add_parser("destination", help="查看或独立开关一个本机收件目标")
+    cmd.add_argument("name", nargs="?", choices=destinations.NAMES)
+    cmd.add_argument("mode", nargs="?", choices=("on", "off"))
+    cmd = commands.add_parser("return", help="把一次交付退回原执行者，按轮次去重")
+    cmd.add_argument("key")
+    cmd.add_argument("--round", type=int, required=True)
+    cmd.add_argument("--owner", required=True)
+    cmd.add_argument("--reason", required=True)
+    cmd.add_argument("--wait", type=int, default=1800, help="本轮总等待上限，秒")
+    cmd.add_argument("--latest", type=int, help="最迟提醒的 Unix 秒")
+    cmd.add_argument("--human", action="store_true", help="需要本人决定，跳过执行者等待")
+    cmd.add_argument("--reviewer", help="不同于原执行者的只读复核者")
+    cmd.add_argument("--proof", help="可信来源指定的本地待验收文件")
+    cmd.add_argument("--sha256", help="事先确认的正确内容摘要")
+    commands.add_parser("queue", help="执行者拉取分配给自己的任务").add_argument("agent")
+    cmd = commands.add_parser("next", help="等待并原子领取一个已分配的任务")
+    cmd.add_argument("agent")
+    cmd.add_argument("--wait", type=int, default=0, help="最多等待 300 秒")
+    for name in ("take", "report", "confirm"):
+        cmd = commands.add_parser(
+            name,
+            help={
+                "take": "领取退回任务",
+                "report": "按角色回报进展",
+                "confirm": "原系统已核验本轮结果",
+            }[name],
+        )
+        cmd.add_argument("ref")
+        if name != "confirm":
+            cmd.add_argument("--agent", required=True)
+        if name == "report":
+            cmd.add_argument("result", choices=("ready", "verified", "blocked"))
     return p.parse_args()
 
 
@@ -109,6 +149,8 @@ def show(rows, cfg, now):
         print(f"[{e['ref']}] {e['priority']} · {status}{e['title']}  ·  {e['reason']}")
         print(f"  {e['action']}  {e['impact']}")
         details = []
+        if e.get("handoff_until") and e["ongoing"]:
+            details.append("下一次检查 " + fmt(e["handoff_until"]))
         if e.get("wait_code"):
             from locator import kind_name, local_hint
 
@@ -273,17 +315,37 @@ def main():
         .expanduser()
         .absolute()
     )
-    home.mkdir(mode=0o700, parents=True, exist_ok=True)
     config = home / "config.json"
     cfg = configure(json.loads(config.read_text(encoding="utf-8")) if config.exists() else {})
+    if args.op == "recommend":
+        import recommend
+
+        report = recommend.inspect(args.path, cfg)
+        if args.json:
+            output(report)
+        else:
+            recommend.show(report)
+        return 0
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
     r = Router(home / "inbox.sqlite3", cfg)
     r.config_path = config
     now = int(time.time())
-    if args.op in ("listen-replies", "listen-cards", "status", "cycle", "dispatch"):
+    if args.op in (
+        "listen-replies",
+        "listen-cards",
+        "status",
+        "cycle",
+        "dispatch",
+        "why",
+        "destination",
+        "inbox",
+        "review",
+        None,
+    ):
         from cards import bind_identity
 
         bound = bind_identity(r, home / "feishu.json")
-        if not bound and args.op.startswith("listen-"):
+        if not bound and (args.op or "").startswith("listen-"):
             raise ValueError("请检查本人飞书绑定和文件权限")
     if cfg["bark_config"]:
         os.environ["ATTENTION_BARK_CONFIG"] = cfg["bark_config"]
@@ -304,7 +366,48 @@ def main():
                 return 0
 
         return listen(r)
-    if args.op == "history":
+    if args.op == "destination":
+        if args.mode:
+            output(destinations.change(r, args.name, args.mode))
+        else:
+            values = destinations.state(r)
+            output(values[args.name] if args.name else values)
+    elif args.op == "why":
+        import explain
+
+        data = explain.describe(r, args.ref, now)
+        if args.json:
+            output(data)
+        else:
+            explain.show(data, cfg["tz"])
+    elif args.op == "return":
+        output(
+            handoff.submit(
+                r,
+                now,
+                args.key,
+                args.round,
+                args.owner,
+                args.reason,
+                wait=args.wait,
+                latest=args.latest,
+                human=args.human,
+                reviewer=args.reviewer,
+                proof=args.proof,
+                digest=args.sha256,
+            )
+        )
+    elif args.op == "next":
+        output(handoff.next_job(r, args.agent, args.wait))
+    elif args.op == "queue":
+        output(handoff.queue(r, args.agent, now))
+    elif args.op in ("take", "report", "confirm"):
+        output(
+            handoff.action(
+                r, args.ref, None, getattr(args, "result", args.op), getattr(args, "agent", None)
+            )
+        )
+    elif args.op == "history":
         out = [
             dict(row)
             for row in r.db.execute(
@@ -404,6 +507,7 @@ def main():
                     k: v for k, v in r.get("card_preflight", {}).items() if k in ("at", "state")
                 },
                 "digest_channel": r.channel("digest", now),
+                "destinations": destinations.state(r),
                 "reply_listener": replies_available(r, now),
                 "guard": guard,
                 "watching": watches,
@@ -537,7 +641,8 @@ def main():
         if args.send:
             from cards import refresh_subscription
 
-            refresh_subscription(r, now)
+            if destinations.enabled(r, "feishu"):
+                refresh_subscription(r, now)
             now = int(time.time())
         sent = early + r.dispatch(now, deliver) if args.send else None
         if args.op == "cycle" and args.send:

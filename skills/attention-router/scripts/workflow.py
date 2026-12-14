@@ -359,8 +359,10 @@ def finish(r, name, job, reply, now):
 
 
 def process(r, home, seconds=22, clock=time.time, worker=invoke, only=None):
-    results = []
+    import handoff
+
     end = time.monotonic() + seconds
+    results = handoff.process(r, clock, only)
     for _ in range(24):
         if time.monotonic() >= end:
             break

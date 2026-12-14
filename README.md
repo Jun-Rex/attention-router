@@ -52,6 +52,12 @@ python3 -B install.py
 
 终端能找到 `~/.local/bin` 时可以直接用 `attention`。在支持的 Agent 中可以说「用 $attention-router 接入夜间渲染。成功静默，超时先查进度，只有我需要选版本时才提醒。」其他工具可用 `python3 -B install.py --skills-dir 目标技能目录` 只装 Skill。升级时加 `--upgrade`，安装器会核对已有文件的清单。
 
+## 交付被退回时
+
+用 `attention recommend .` 检查项目里可能已有的提醒。按[交接规则](skills/attention-router/references/coordination.md)登记一次退回，原执行者领取后处理，备用只检查结果。超过约定时间仍未解决才请本人介入。用 `attention why 编号` 查看原因，`attention destination` 核对投递目标。
+
+无需账号即可运行 `python3 -B examples/returned_delivery.py`，观察原执行者和只读复核者如何分工。
+
 ## 配置自己的第一条提醒
 
 默认只写本地收件箱。下面是最小的 macOS 示例。把它合入 `~/.local/state/attention-router/config.json`，保留已有来源。把时区、窗口和来源名换成你自己的。

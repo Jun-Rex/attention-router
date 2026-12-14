@@ -8,6 +8,8 @@ import subprocess
 import time
 
 import cards
+import destinations
+import handoff
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS views(
  message TEXT PRIMARY KEY, owner TEXT NOT NULL, kind TEXT NOT NULL, sent INTEGER NOT NULL,
@@ -52,6 +54,14 @@ def _status(r, ref, source, binding, now, message, sent):
         WHERE c.id||'.'||c.revision=? AND c.source=?""",
         (ref, ref, source),
     ).fetchone()
+    if (
+        source == "returns"
+        and row
+        and r.db.execute(
+            "SELECT 1 FROM returns_queue WHERE ref=? AND phase='closed'", (ref,)
+        ).fetchone()
+    ):
+        return "本轮已核验关闭", True, "green"
     previous = r.db.execute("SELECT phase FROM flows WHERE ref=?", (ref,)).fetchone()
     if previous and previous[0] == "done":
         return (
@@ -188,7 +198,11 @@ def _edit(r, row, view):
 def sync(r, now, limit=1, ref_event=None):
     """Only update acknowledged outbound messages. Never replay an action or a send."""
     try:
-        if not r.cfg.get("sync_feedback") or not cards.binding_current(r):
+        if (
+            not r.cfg.get("sync_feedback")
+            or not destinations.enabled(r, "feishu")
+            or not cards.binding_current(r)
+        ):
             return
         owner = cards._digest(*cards._owner())
         if not r.db.execute(
@@ -231,6 +245,8 @@ def sync(r, now, limit=1, ref_event=None):
                 stats[key] = stats.get(key, 0) + 1
                 stats.update(last=key, at=int(time.time()))
                 r.set("feedback", stats)
+                for ref, _, _ in json.loads(row["refs"]):
+                    handoff.log(r, ref, stats["at"], "原消息回写", "已更新" if success else "未确认")
                 if success and done:
                     r.db.execute("DELETE FROM views WHERE message=?", (msg,))
                     r.db.execute("DELETE FROM card_buttons WHERE message=?", (msg,))

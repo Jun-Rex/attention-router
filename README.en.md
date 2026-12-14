@@ -56,6 +56,12 @@ This example uses a fresh, temporary inbox and resolves the request at the sourc
 
 Expect one pending decision, then an empty list. Keep the same `source` and `key` for the lifetime of a decision. Increase `seq` only when the state changes. Use `watch` for a promised check-in, `blocked` for a recoverable issue and `needs_human` when only a person can act. Set `latest` to the last useful reminder time in Unix seconds. Urgent delivery also requires a trusted source and an explicitly configured route.
 
+## Returned work
+
+Run `python3 -B examples/returned_delivery.py` for a local two-process demo. The original worker gets the first opportunity to fix a return. A separate reviewer checks the outcome. Replays share a round, while a new return gets a new round. See the [handoff protocol](skills/attention-router/references/coordination.md) for the pull interface, time limits and trust boundary.
+
+Use `attention recommend .` for offline setup suggestions, `attention destination` for local delivery switches, and `attention why REF` to trace a decision.
+
 ## Connect a real workflow
 
 1. Choose one trusted host. Keep configuration, SQLite state and channel credentials local. Forward only the facts required to make a decision. Each producer can emit JSON Lines.

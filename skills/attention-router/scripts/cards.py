@@ -359,6 +359,10 @@ def send_card(router, token, items, now):
 
 
 def _send(router, token, items, now, msg_type, render, status_key, bind=None):
+    import destinations
+
+    if not destinations.enabled(router, "feishu"):
+        return {"state": "failed", "reason": "destination_off"}
     if not binding_current(router):
         return {"state": "failed", "reason": "binding_changed"}
     if not available(router, now, status_key):
