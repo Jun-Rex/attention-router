@@ -1,0 +1,4 @@
+interface:
+  display_name: "个人通知与任务接手"
+  short_description: "给任意任务设计和接入低打扰通知，判断何时必须由本人接手"
+  default_prompt: "用 $attention-router 为这项任务定义何时需要我、怎样安静跟踪和验证，并接入已有渠道。"
