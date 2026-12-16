@@ -47,6 +47,19 @@ NOTIFY = {
 POST = dict(PRE, hook_event_name="PostToolUse")
 END = {"session_id": "PRIVATE-A", "hook_event_name": "SessionEnd"}
 STOP = dict(END, hook_event_name="Stop")
+# PermissionRequest carries no tool_use_id and also fires for calls denied without a prompt.
+ASK = {
+    "session_id": "PRIVATE-A",
+    "hook_event_name": "PermissionRequest",
+    "tool_name": "Bash",
+    "tool_input": {"command": "PRIVATE rm"},
+}
+ASK_B = dict(ASK, tool_input={"command": "PRIVATE test"})
+ASK_C = dict(ASK, tool_input={"command": "PRIVATE build"})
+
+
+def ran(request, ident="PRIVATE-ran"):
+    return dict(request, hook_event_name="PostToolUse", tool_use_id=ident)
 
 
 @unittest.skipUnless(os.name == "posix", "POSIX VM")
@@ -95,6 +108,90 @@ class Forward(unittest.TestCase):
             if p.is_file() and p != self.module:
                 self.assertNotIn(b"PRIVATE", p.read_bytes())
         return sorted(x["state"] for x in items)
+
+    def age(self, seconds):
+        """Make every remembered PermissionRequest older, as if time had passed."""
+        with closing(
+            sqlite3.connect(
+                self.home / ".local/state/attention-router-vm/forward.sqlite3", isolation_level=None
+            )
+        ) as db:
+            db.execute("UPDATE permissions SET at=at-?", (seconds * 1_000_000_000,))
+
+    def test_denied_without_prompt_is_not_reported(self):
+        for shared in (True, False):
+            with self.subTest(shared=shared):
+                self.setUp()
+                if shared:
+                    self.folder.mkdir(mode=0o700)
+                self.call(ASK)
+                other = dict(PRE, tool_name="Bash", tool_input={"command": "PRIVATE ls"})
+                self.call(other)
+                self.call(ran(other))
+                if shared:
+                    self.assertFalse(self.status())
+                self.assertFalse(self.messages())
+
+    def test_denied_then_real_prompt(self):
+        for gap in (2, 120):
+            with self.subTest(gap=gap):
+                self.setUp()
+                self.folder.mkdir(mode=0o700)
+                self.call(ASK)
+                self.age(gap)
+                self.call(ASK_B)
+                self.age(6)
+                self.call(NOTIFY)
+                self.assertEqual(self.status(), ["needs_human"])
+                self.call(ran(ASK_B))
+                self.assertEqual(self.status(), ["resolved"])
+                self.assertFalse(self.messages())
+
+    def test_parallel_prompts_close_separately(self):
+        self.folder.mkdir(mode=0o700)
+        self.call(ASK_B)
+        self.call(ASK_C)
+        self.age(6)
+        self.call(NOTIFY)
+        self.call(NOTIFY)
+        self.assertEqual(self.status(), ["needs_human"] * 2)
+        self.call(ran(ASK_B, "PRIVATE-b"))
+        self.assertEqual(self.status(), ["needs_human", "resolved"])
+        self.call(ran(ASK_C, "PRIVATE-c"))
+        self.assertEqual(self.status(), ["resolved"] * 2)
+        self.assertFalse(self.messages())
+
+    def test_parallel_prompts_local_push_each_and_close(self):
+        self.call(ASK_B)
+        self.call(ASK_C)
+        self.age(6)
+        self.call(NOTIFY)
+        self.call(NOTIFY)
+        self.assertEqual(len(self.messages()), 2)
+        self.call(ran(ASK_B, "PRIVATE-b"))
+        self.call(ran(ASK_C, "PRIVATE-c"))
+        with closing(
+            sqlite3.connect(
+                self.home / ".local/state/attention-router-vm/forward.sqlite3", isolation_level=None
+            )
+        ) as db:
+            routes = [r for (r,) in db.execute("SELECT route FROM active WHERE k!=''")]
+        self.assertEqual(sorted(routes), ["closed", "closed"])
+
+    def test_same_command_retried_after_denial(self):
+        for gap in (3, 120):
+            with self.subTest(gap=gap):
+                self.setUp()
+                self.folder.mkdir(mode=0o700)
+                self.call(ASK)
+                self.age(gap)
+                self.call(ASK)
+                self.age(6)
+                self.call(NOTIFY)
+                self.assertEqual(self.status(), ["needs_human"])
+                self.call(ran(ASK))
+                self.assertEqual(self.status(), ["resolved"])
+                self.assertFalse(self.messages())
 
     def test_session_end_filters_out_of_order_then_allows_resume(self):
         self.folder.mkdir(mode=0o700)
@@ -169,6 +266,10 @@ class Forward(unittest.TestCase):
         flag = self.home / ".local/state/attention-router-vm/permissions.pending"
         self.call(trigger)
         self.call(second)
+        self.assertFalse(self.status())
+        # Each prompt actually shown raises its own Notification; each opens one wait.
+        self.call(NOTIFY)
+        self.assertEqual(self.status(), ["needs_human"])
         self.call(NOTIFY)
         self.assertTrue(flag.exists())
         self.assertEqual(self.status(), ["needs_human"] * 2)

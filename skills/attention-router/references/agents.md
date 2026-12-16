@@ -62,12 +62,12 @@ python3 -I -B /trusted/vm_forward.py /trusted/bark_notify.py /private/AttentionE
 |---|---|
 | PreToolUse | 匹配 `^(AskUserQuestion\|ExitPlanMode)$`，按会话和工具编号去重 |
 | PostToolUse、PostToolUseFailure | 同样匹配，撤回对应编号，撤回写入失败时留待后续事件再试 |
-| PermissionRequest | 仅在来宾保存工具和参数摘要，不返回权限决定。一般工具的 PostToolUse 和 PostToolUseFailure 可在存在 `~/.local/state/attention-router-vm/permissions.pending` 时调用同一个处理器。只撤回唯一匹配项，多个相同请求不猜测对应关系 |
-| Notification | 权限请求短期合并，独立表单单列。无请求号的通知不能靠其他工具结束证明已处理 |
+| PermissionRequest | 仅在来宾保存工具和参数摘要，不建项，不返回权限决定。它在询问前触发，也会在无法询问、直接自动拒绝时触发，所以不能当作有人在等。一般工具的 PostToolUse 和 PostToolUseFailure 可在存在 `~/.local/state/attention-router-vm/permissions.pending` 时调用同一个处理器，撤回与之配对的那一项。相同请求有多条时只认已建项的那条，仍不唯一就不猜测对应关系 |
+| Notification | `permission_prompt` 只在确实询问到人、约 6 秒未答时出现，此时才建项：配给 90 秒内尚未配对、登记时间最接近 6 秒前的权限请求，找不到时同会话合并为一项。独立表单单列。无请求号的通知不能靠其他工具结束证明已处理 |
 | Stop | 只复用原处理器已核实的阻塞判断，普通结束不通知 |
 | SessionEnd | 撤回同会话等待，接下来 15 秒抑制乱序事件，此时立即恢复同一会话也可能略过新请求 |
 
-等待最多保留 15 分钟。共享明确不可写时，仅原有兼容类别可走来宾本地 Bark。独立表单没有此备用渠道，链路恢复后允许原来源重新上报。写入结果不明时不另发。专用目录可见不能证明来宾正在上报。验收时用脱敏模拟问题重复上报两次，核对宿主仅一项，再发配对的结束事件并确认撤回。另测来宾离线、乱序和并发表单。投递与真实会话是否加载 Hook 分别验收。
+等待最多保留 15 分钟。在询问框里拒绝不会产生撤回事件，这一项到时限才消失。共享明确不可写时，仅原有兼容类别可走来宾本地 Bark。独立表单没有此备用渠道，链路恢复后允许原来源重新上报。写入结果不明时不另发。专用目录可见不能证明来宾正在上报。验收时用脱敏模拟问题重复上报两次，核对宿主仅一项，再发配对的结束事件并确认撤回。另测来宾离线、乱序和并发表单。投递与真实会话是否加载 Hook 分别验收。
 
 ## Codex 桌面和 CLI 的本地提问
 

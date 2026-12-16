@@ -88,13 +88,24 @@ def flush(db, folder):
         db.execute("UPDATE active SET route='closed' WHERE s=? AND k=?", (session, key))
 
 
-def forward(db, folder, session, kind, tool, *, defer_local=False):
+def wait_key(session, tool):
+    return "claude-wait-" + local.digest(json.dumps([session, tool]))[:32]
+
+
+def opened(db, session, ident, routes=("shared", "local", "closing", "closed")):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='active'").fetchone():
+        return False
+    row = db.execute(
+        "SELECT route FROM active WHERE s=? AND k=?", (session, wait_key(session, ident))
+    ).fetchone()
+    return bool(row) and row[0] in routes
+
+
+def forward(db, folder, session, kind, tool):
     now = time.time_ns()
     # A form is independent of a pending tool even when it has no tool_use_id.
     form_key = "claude-wait-" + local.digest(json.dumps([session, None, "form"]))[:32]
-    key = (
-        form_key if kind == "form" else "claude-wait-" + local.digest(json.dumps([session, tool]))[:32]
-    )
+    key = form_key if kind == "form" else wait_key(session, tool)
     db.execute("CREATE TABLE IF NOT EXISTS active(s,k,at,route,PRIMARY KEY(s,k))")
     db.execute("DELETE FROM active WHERE at<=?", (now - 900_000_000_000,))
     if kind in ("SessionEnd", "PostToolUse", "PostToolUseFailure"):
@@ -155,11 +166,6 @@ def forward(db, folder, session, kind, tool, *, defer_local=False):
         raise OSError
     if result:
         return False
-    if defer_local:
-        # Do not interrupt on the preflight hook. A later Notification can use
-        # the local route if the share was genuinely unavailable.
-        db.execute("DELETE FROM active WHERE s=? AND k=?", (session, key))
-        return False
     if kind == "form":
         # No local delivery for forms. Only a confirmed miss may release the reservation.
         db.execute("DELETE FROM active WHERE s=? AND k=?", (session, key))
@@ -187,12 +193,16 @@ def correlate(db, folder, session, data, kind, tool):
             if kind == "PermissionRequest":
                 token = local.digest(match + str(now))
                 db.execute("INSERT INTO permissions VALUES(?,?,?,?)", (session, match, now, token))
-                # Pair the wait with the later tool result even if a second
-                # independent permission arrives before Notification.
-                return forward(db, folder, session, "permission", token, defer_local=True)
+                # Only remember it for pairing. PermissionRequest also fires for calls that
+                # are denied without a prompt; the wait opens on the permission_prompt
+                # Notification, which comes only while a person is actually being asked.
+                return False
             rows = db.execute(
                 "SELECT id FROM permissions WHERE s=? AND k=?", (session, match)
             ).fetchall()
+            if len(rows) > 1:
+                # A call denied without a prompt leaves an identical entry that never opened.
+                rows = [r for r in rows if opened(db, session, r[0], ("shared", "local"))] or rows
             if len(rows) == 1:
                 forward(db, folder, session, kind, rows[0][0])
                 db.execute("DELETE FROM permissions WHERE id=?", rows[0])
@@ -201,16 +211,25 @@ def correlate(db, folder, session, data, kind, tool):
         if data.get("tool_name") not in ("AskUserQuestion", "ExitPlanMode"):
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='active'").fetchone():
                 return False
-            key = "claude-wait-" + local.digest(json.dumps([session, tool]))[:32]
-            if not db.execute("SELECT 1 FROM active WHERE s=? AND k=?", (session, key)).fetchone():
+            if not db.execute(
+                "SELECT 1 FROM active WHERE s=? AND k=?", (session, wait_key(session, tool))
+            ).fetchone():
                 flush(db, folder)
                 return False
     if kind == "permission" and not tool:
+        # Every prompt actually shown raises its own permission_prompt about six seconds
+        # after its PermissionRequest; a request denied without a prompt never does. Bind to
+        # the request not yet paired whose age is nearest that delay.
         rows = db.execute(
-            "SELECT id FROM permissions WHERE s=? AND at>=?", (session, now - 90_000_000_000)
+            "SELECT id,at FROM permissions WHERE s=? AND at>=?", (session, now - 90_000_000_000)
         ).fetchall()
-        if len(rows) == 1:
-            tool = rows[0][0]
+        free = sorted(
+            (abs(now - at - 6_000_000_000), ident)
+            for ident, at in rows
+            if not opened(db, session, ident)
+        )
+        if free:
+            tool = free[0][1]
     return forward(db, folder, session, kind, tool)
 
 
