@@ -179,7 +179,8 @@ def correlate(db, folder, session, data, kind, tool):
     # Match only a unique request; never close every wait in a parallel session.
     now = time.time_ns()
     db.execute("CREATE TABLE IF NOT EXISTS permissions(s,k,at,id PRIMARY KEY)")
-    db.execute("DELETE FROM permissions WHERE at<=?", (now - 900_000_000_000,))
+    # A wait opens up to 90 s after its request and then lives 900 s. Keep the pairing as long.
+    db.execute("DELETE FROM permissions WHERE at<=?", (now - 990_000_000_000,))
     if kind == "SessionEnd":
         db.execute("DELETE FROM permissions WHERE s=?", (session,))
     if kind == "PermissionRequest" or kind in ("PostToolUse", "PostToolUseFailure"):
@@ -196,17 +197,20 @@ def correlate(db, folder, session, data, kind, tool):
                 # Only remember it for pairing. PermissionRequest also fires for calls that
                 # are denied without a prompt; the wait opens on the permission_prompt
                 # Notification, which comes only while a person is actually being asked.
-                return False
-            rows = db.execute(
-                "SELECT id FROM permissions WHERE s=? AND k=?", (session, match)
-            ).fetchall()
-            if len(rows) > 1:
-                # A call denied without a prompt leaves an identical entry that never opened.
-                rows = [r for r in rows if opened(db, session, r[0], ("shared", "local"))] or rows
-            if len(rows) == 1:
-                forward(db, folder, session, kind, rows[0][0])
-                db.execute("DELETE FROM permissions WHERE id=?", rows[0])
+            else:
+                rows = db.execute(
+                    "SELECT id FROM permissions WHERE s=? AND k=?", (session, match)
+                ).fetchall()
+                if len(rows) > 1:
+                    # A call denied without a prompt leaves an identical entry that never opened.
+                    rows = [r for r in rows if opened(db, session, r[0], ("shared", "local"))] or rows
+                if len(rows) == 1:
+                    forward(db, folder, session, kind, rows[0][0])
+                    db.execute("DELETE FROM permissions WHERE id=?", rows[0])
         if kind == "PermissionRequest":
+            # Still deliver a close that an earlier failed write left behind.
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='active'").fetchone():
+                flush(db, folder)
             return False
         if data.get("tool_name") not in ("AskUserQuestion", "ExitPlanMode"):
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='active'").fetchone():

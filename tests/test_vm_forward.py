@@ -109,14 +109,15 @@ class Forward(unittest.TestCase):
                 self.assertNotIn(b"PRIVATE", p.read_bytes())
         return sorted(x["state"] for x in items)
 
-    def age(self, seconds):
-        """Make every remembered PermissionRequest older, as if time had passed."""
+    def age(self, seconds, tables=("permissions",)):
+        """Make remembered requests (and optionally waits) older, as if time had passed."""
         with closing(
             sqlite3.connect(
                 self.home / ".local/state/attention-router-vm/forward.sqlite3", isolation_level=None
             )
         ) as db:
-            db.execute("UPDATE permissions SET at=at-?", (seconds * 1_000_000_000,))
+            for table in tables:
+                db.execute(f"UPDATE {table} SET at=at-?", (seconds * 1_000_000_000,))
 
     def test_denied_without_prompt_is_not_reported(self):
         for shared in (True, False):
@@ -146,6 +147,40 @@ class Forward(unittest.TestCase):
                 self.call(ran(ASK_B))
                 self.assertEqual(self.status(), ["resolved"])
                 self.assertFalse(self.messages())
+
+    def test_prompt_pairs_with_request_nearest_delay(self):
+        # The real prompt was requested six seconds ago; a later call was denied silently.
+        self.folder.mkdir(mode=0o700)
+        self.call(ASK_B)
+        self.age(5)
+        self.call(ASK)
+        self.age(1)
+        self.call(NOTIFY)
+        self.assertEqual(self.status(), ["needs_human"])
+        self.call(ran(ASK_B))
+        self.assertEqual(self.status(), ["resolved"])
+
+    def test_pairing_outlives_wait_opened_late(self):
+        self.folder.mkdir(mode=0o700)
+        self.call(ASK_B)
+        self.age(6)
+        self.call(NOTIFY)
+        # The wait opened six seconds after its request and has not expired yet.
+        self.age(896, ("permissions", "active"))
+        self.call(ran(ASK_B))
+        self.assertEqual(self.status(), ["resolved"])
+
+    def test_silent_denial_retries_interrupted_close(self):
+        self.folder.mkdir(mode=0o700)
+        self.call(ASK_B)
+        self.age(6)
+        self.call(NOTIFY)
+        self.folder.chmod(0o755)
+        self.call(ran(ASK_B), code=1)
+        self.folder.chmod(0o700)
+        self.call(ASK)
+        self.assertEqual(self.status(), ["resolved"])
+        self.assertFalse(self.messages())
 
     def test_parallel_prompts_close_separately(self):
         self.folder.mkdir(mode=0o700)
