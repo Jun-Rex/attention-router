@@ -16,7 +16,12 @@ def check(job):
         return "ask"
     samples = json.loads(Path(config["path"]).expanduser().read_bytes())[name]
     stamp = samples[-1]["at"]
-    if samples[-1]["ok"] is True and type(stamp) is int and 0 <= time.time() - stamp <= 165:
+    if (
+        samples[-1]["ok"] is True
+        and type(stamp) is int
+        and stamp > job.get("initial_sample", 0)
+        and 0 <= time.time() - stamp <= 165
+    ):
         return "verified" if job["stage"] == "verify" else "done"
     return "ask"
 

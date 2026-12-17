@@ -144,14 +144,14 @@ def plan_service(home, script, args, kind):
         "cards": [str(script), "listen-cards", "--if-subscribed"],
     }[kind]
 
-    def definition(live):
+    def definition(live, *, legacy=False):
         command = [PYTHON, "-B", *executable]
         if live and not listening:
             command.append("--send")
         schedule = (
             {"KeepAlive": True, "ThrottleInterval": 60} if listening else {"StartInterval": interval}
         )
-        if kind == "cards":
+        if kind == "cards" and legacy:
             schedule = {"StartInterval": 900}
         return plistlib.dumps(
             {
@@ -167,7 +167,10 @@ def plan_service(home, script, args, kind):
     if path.is_symlink():
         raise ValueError("服务配置是链接，未修改")
     previous = path.read_bytes() if path.exists() else None
-    if previous is not None and previous not in (definition(False), definition(True)):
+    migrate = (
+        kind == "cards" and previous == definition(False, legacy=True) and (args.stop or args.upgrade)
+    )
+    if previous is not None and previous not in (definition(False), definition(True)) and not migrate:
         raise ValueError(f"已有服务配置来源不明或已修改，未覆盖 {label}")
     if args.stop and previous is None:
         return None
@@ -193,7 +196,7 @@ def plan_service(home, script, args, kind):
             and any(line.startswith("pid = ") for line in lines)
         ):
             raise ValueError(f"{label} 正在检查，请稍后再试")
-        if not args.stop and previous != definition(args.send):
+        if not args.stop and not migrate and previous != definition(args.send):
             raise ValueError("切换投递模式前请先执行 --stop")
 
     def apply():
@@ -203,7 +206,9 @@ def plan_service(home, script, args, kind):
                 launchctl("bootout", job)
             print(f"{label} 已停用")
             return
-        if loaded is None:
+        if migrate and loaded is not None:
+            launchctl("bootout", job)
+        if loaded is None or migrate:
             state.mkdir(parents=True, exist_ok=True, mode=0o700)
             path.parent.mkdir(parents=True, exist_ok=True)
             if previous != definition(args.send):
@@ -213,7 +218,7 @@ def plan_service(home, script, args, kind):
             launchctl("print", job)
         if listening:
             print(f"{label} 本人回复监听已注册" if kind == "replies" else f"{label} 卡片订阅检查已注册")
-            if loaded is not None and args.upgrade:
+            if loaded is not None and args.upgrade and not migrate:
                 print(
                     f"保留已加载的监听进程。若代码有更新，空闲时执行 launchctl kill SIGTERM {job} 重新加载"
                 )

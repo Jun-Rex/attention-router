@@ -47,6 +47,19 @@ NOTIFY = {
 POST = dict(PRE, hook_event_name="PostToolUse")
 END = {"session_id": "PRIVATE-A", "hook_event_name": "SessionEnd"}
 STOP = dict(END, hook_event_name="Stop")
+# PermissionRequest carries no tool_use_id and also fires for calls denied without a prompt.
+ASK = {
+    "session_id": "PRIVATE-A",
+    "hook_event_name": "PermissionRequest",
+    "tool_name": "Bash",
+    "tool_input": {"command": "PRIVATE rm"},
+}
+ASK_B = dict(ASK, tool_input={"command": "PRIVATE test"})
+ASK_C = dict(ASK, tool_input={"command": "PRIVATE build"})
+
+
+def ran(request, ident="PRIVATE-ran"):
+    return dict(request, hook_event_name="PostToolUse", tool_use_id=ident)
 
 
 @unittest.skipUnless(os.name == "posix", "POSIX VM")
@@ -95,6 +108,125 @@ class Forward(unittest.TestCase):
             if p.is_file() and p != self.module:
                 self.assertNotIn(b"PRIVATE", p.read_bytes())
         return sorted(x["state"] for x in items)
+
+    def age(self, seconds, tables=("permissions",)):
+        """Make remembered requests (and optionally waits) older, as if time had passed."""
+        with closing(
+            sqlite3.connect(
+                self.home / ".local/state/attention-router-vm/forward.sqlite3", isolation_level=None
+            )
+        ) as db:
+            for table in tables:
+                db.execute(f"UPDATE {table} SET at=at-?", (seconds * 1_000_000_000,))
+
+    def test_denied_without_prompt_is_not_reported(self):
+        for shared in (True, False):
+            with self.subTest(shared=shared):
+                self.setUp()
+                if shared:
+                    self.folder.mkdir(mode=0o700)
+                self.call(ASK)
+                other = dict(PRE, tool_name="Bash", tool_input={"command": "PRIVATE ls"})
+                self.call(other)
+                self.call(ran(other))
+                if shared:
+                    self.assertFalse(self.status())
+                self.assertFalse(self.messages())
+
+    def test_denied_then_real_prompt(self):
+        for gap in (2, 120):
+            with self.subTest(gap=gap):
+                self.setUp()
+                self.folder.mkdir(mode=0o700)
+                self.call(ASK)
+                self.age(gap)
+                self.call(ASK_B)
+                self.age(6)
+                self.call(NOTIFY)
+                self.assertEqual(self.status(), ["needs_human"])
+                self.call(ran(ASK_B))
+                self.assertEqual(self.status(), ["resolved"])
+                self.assertFalse(self.messages())
+
+    def test_prompt_pairs_with_request_nearest_delay(self):
+        # The real prompt was requested six seconds ago; a later call was denied silently.
+        self.folder.mkdir(mode=0o700)
+        self.call(ASK_B)
+        self.age(5)
+        self.call(ASK)
+        self.age(1)
+        self.call(NOTIFY)
+        self.assertEqual(self.status(), ["needs_human"])
+        self.call(ran(ASK_B))
+        self.assertEqual(self.status(), ["resolved"])
+
+    def test_pairing_outlives_wait_opened_late(self):
+        self.folder.mkdir(mode=0o700)
+        self.call(ASK_B)
+        self.age(6)
+        self.call(NOTIFY)
+        # The wait opened six seconds after its request and has not expired yet.
+        self.age(896, ("permissions", "active"))
+        self.call(ran(ASK_B))
+        self.assertEqual(self.status(), ["resolved"])
+
+    def test_silent_denial_retries_interrupted_close(self):
+        self.folder.mkdir(mode=0o700)
+        self.call(ASK_B)
+        self.age(6)
+        self.call(NOTIFY)
+        self.folder.chmod(0o755)
+        self.call(ran(ASK_B), code=1)
+        self.folder.chmod(0o700)
+        self.call(ASK)
+        self.assertEqual(self.status(), ["resolved"])
+        self.assertFalse(self.messages())
+
+    def test_parallel_prompts_close_separately(self):
+        self.folder.mkdir(mode=0o700)
+        self.call(ASK_B)
+        self.call(ASK_C)
+        self.age(6)
+        self.call(NOTIFY)
+        self.call(NOTIFY)
+        self.assertEqual(self.status(), ["needs_human"] * 2)
+        self.call(ran(ASK_B, "PRIVATE-b"))
+        self.assertEqual(self.status(), ["needs_human", "resolved"])
+        self.call(ran(ASK_C, "PRIVATE-c"))
+        self.assertEqual(self.status(), ["resolved"] * 2)
+        self.assertFalse(self.messages())
+
+    def test_parallel_prompts_local_push_each_and_close(self):
+        self.call(ASK_B)
+        self.call(ASK_C)
+        self.age(6)
+        self.call(NOTIFY)
+        self.call(NOTIFY)
+        self.assertEqual(len(self.messages()), 2)
+        self.call(ran(ASK_B, "PRIVATE-b"))
+        self.call(ran(ASK_C, "PRIVATE-c"))
+        with closing(
+            sqlite3.connect(
+                self.home / ".local/state/attention-router-vm/forward.sqlite3", isolation_level=None
+            )
+        ) as db:
+            routes = [r for (r,) in db.execute("SELECT route FROM active WHERE k!=''")]
+        self.assertEqual(sorted(routes), ["closed", "closed"])
+
+    def test_same_command_retried_after_denial(self):
+        for gap in (3, 120):
+            with self.subTest(gap=gap):
+                self.setUp()
+                self.folder.mkdir(mode=0o700)
+                self.call(ASK)
+                self.age(gap)
+                self.call(ASK)
+                self.age(6)
+                self.call(NOTIFY)
+                self.assertEqual(self.status(), ["needs_human"])
+                self.call(ran(ASK))
+                self.assertEqual(self.status(), ["resolved"])
+                self.assertFalse(self.messages())
 
     def test_session_end_filters_out_of_order_then_allows_resume(self):
         self.folder.mkdir(mode=0o700)
@@ -159,6 +291,30 @@ class Forward(unittest.TestCase):
         self.call(NOTIFY)
         self.call(NOTIFY)
         self.assertEqual(self.status(), ["needs_human", "needs_human"])
+        self.assertFalse(self.messages())
+
+    def test_two_permissions_share_no_plaintext_and_close_separately(self):
+        self.folder.mkdir(mode=0o700)
+        trigger = dict(PRE, hook_event_name="PermissionRequest", tool_name="Edit")
+        trigger.pop("tool_use_id")
+        second = dict(trigger, tool_input={"text": "PRIVATE-two"})
+        flag = self.home / ".local/state/attention-router-vm/permissions.pending"
+        self.call(trigger)
+        self.call(second)
+        self.assertFalse(self.status())
+        # Each prompt actually shown raises its own Notification; each opens one wait.
+        self.call(NOTIFY)
+        self.assertEqual(self.status(), ["needs_human"])
+        self.call(NOTIFY)
+        self.assertTrue(flag.exists())
+        self.assertEqual(self.status(), ["needs_human"] * 2)
+        self.call(dict(POST, tool_name="Read"))
+        self.assertEqual(self.status(), ["needs_human"] * 2)
+        self.call(dict(second, hook_event_name="PostToolUse", tool_use_id="PRIVATE-B"))
+        self.assertEqual(self.status(), ["needs_human", "resolved"])
+        self.call(dict(trigger, hook_event_name="PostToolUseFailure", tool_use_id="PRIVATE-A"))
+        self.assertEqual(self.status(), ["resolved", "resolved"])
+        self.assertFalse(flag.exists())
         self.assertFalse(self.messages())
 
     def test_parallel_scope_and_replay(self):
@@ -228,7 +384,12 @@ class Forward(unittest.TestCase):
             previous = json.loads(snapshot.read_bytes())
             guest.bridge.spool(
                 self.folder,
-                {"source": "vm1", "key": previous["key"], "state": "resolved", "seq": previous["seq"] + 1},
+                {
+                    "source": "vm1",
+                    "key": previous["key"],
+                    "state": "resolved",
+                    "seq": previous["seq"] + 1,
+                },
             )
             db.execute("UPDATE active SET route='closed'")
             with (

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import ssl
+import stat
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -40,7 +41,13 @@ def _bark_target():
     if bool(endpoint) == bool(filename):
         raise ValueError
     if filename:
-        config = json.loads(Path(filename).expanduser().read_text(encoding="utf-8"))
+        path = Path(filename).expanduser()
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode) or (
+            os.name == "posix" and (st.st_mode & 0o077 or st.st_uid != os.geteuid())
+        ):
+            raise ValueError
+        config = json.loads(path.read_text(encoding="utf-8"))
         endpoint = config.get("endpoint") if isinstance(config, dict) else None
     if not isinstance(endpoint, str):
         raise TypeError
@@ -57,6 +64,15 @@ def _bark_target():
     ):
         raise ValueError
     return url.netloc, url.path[1:]
+
+
+def bark_ready():
+    """Validate local settings without contacting the server or exposing the key."""
+    try:
+        _bark_target()
+        return True
+    except _ERRORS + (RuntimeError, TypeError):
+        return False
 
 
 def _result(status, reply, channel):

@@ -80,7 +80,11 @@ class CardTest(unittest.TestCase):
         self.buttons = [
             b["columns"][0]["elements"][1:] for b in self.blocks if b["tag"] == "column_set"
         ]
-        self.assertEqual(sum(b["type"] == "primary_filled" for group in self.buttons for b in group), 1)
+        for group in self.buttons:
+            if group[0]["text"]["content"].startswith("我已接手"):
+                self.assertEqual(group[0]["type"], "primary_filled")
+            else:
+                self.assertEqual({b["type"] for b in group}, {"default"})
 
     def event(self, button=0, group=0, **kwargs):
         key = self.buttons[group][button]["behaviors"][0]["value"]
@@ -154,7 +158,7 @@ class CardTest(unittest.TestCase):
         self.send()
         self.assertNotIn("选片", json.dumps(self.card, ensure_ascii=False))
         self.assertEqual(
-            [b["text"]["content"] for b in self.buttons[0]], ["我来处理", "30 分钟后再提醒"]
+            [b["text"]["content"] for b in self.buttons[0]], ["我已接手，停止提醒", "30 分钟后再提醒"]
         )
         self.assertEqual(cards.apply_event(self.r, self.event(), NOW)["reason"], "ack")
         self.assertIsNone(self.r.inbox(NOW)[0]["answer"])
@@ -435,18 +439,28 @@ class CardTest(unittest.TestCase):
             return feishu_reply.apply_event(router, event, now)
 
         self.cli.side_effect = [reply(IDENTITY)]
-        with patch("cards.time") as clock, patch("cards.queue.Queue") as queues, patch(
-            "cards.threading"
-        ), patch("cards.subprocess.Popen"):
+        with (
+            patch("cards.time") as clock,
+            patch("cards.queue.Queue") as queues,
+            patch("cards.threading"),
+            patch("cards.subprocess.Popen"),
+        ):
             clock.time.side_effect = lambda: NOW + elapsed
             clock.monotonic.side_effect = lambda: elapsed
             queues.return_value.get.side_effect = read_line
-            self.assertEqual(cards._listen(self.r, feishu_reply.EVENT, feishu_reply.HEARTBEAT, handler), 1)
+            self.assertEqual(
+                cards._listen(self.r, feishu_reply.EVENT, feishu_reply.HEARTBEAT, handler), 1
+            )
             clock.sleep.assert_not_called()
             self.assertLess(queues.return_value.get.call_count, 40)
-        self.assertEqual(handled, [
-            ("om_private_reply", NOW), ("om_other", NOW), ("om_private_reply", NOW + 16),
-        ])
+        self.assertEqual(
+            handled,
+            [
+                ("om_private_reply", NOW),
+                ("om_other", NOW),
+                ("om_private_reply", NOW + 16),
+            ],
+        )
         self.assertEqual(self.r.inbox(NOW + 16)[0]["answer"], "B")
         self.assertFalse(self.r.get(feishu_reply.HEARTBEAT)["ready"])
         self.assertEqual(self.cli.call_count, 3)

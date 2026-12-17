@@ -48,18 +48,19 @@ def available(router, now):
 
 def _text(router, items, now, tag=None):
     urgent = any(i.get("tier") == "urgent" for i in items)
-    lines = [("现在需要你" if urgent else "待你处理") + f" · {len(items)} 项"]
+    more = max(len(items) - 5, items[0].get("more", 0))
+    lines = [("请尽快处理" if urgent else "待你处理") + f" · {min(5, len(items))} 项"]
     bindings = []
     single = len(items) == 1
     for index, item in enumerate(items[:5], 1):
         source = router.cfg["sources"][item["source"]]
         public = source.get("card_public") is True
-        heading = item["title"] if public else f"{source['label']} · {item['ref']}（隐私模式）"
+        heading = cards.heading(router, item, now)
         lines.append(f"\n{index}. {heading}")
         actions = []
         for pos, choice in enumerate(cards.choices_for(source, item)):
             actions.append((chr(65 + pos), choice, "reply", pos))
-        if not actions:
+        if not actions or item["source"] == "selection":
             actions.append(("接手", "", "ack", None))
         if (
             not item.get("answer")
@@ -82,19 +83,20 @@ def _text(router, items, now, tag=None):
                 )
             label = code if single else (numbered if choice else f"{index} {code}")
             if choice:
-                lines.append(f"  {label} · {choice}")
+                detail = item["comparison"][pos] if item["source"] == "selection" else choice
+                lines.append(f"  {label} · {detail}" if detail != code else "  选 " + label)
             else:
                 commands.append(label + ("（30 分钟）" if code == "推迟" else ""))
         if commands:
             lines.append("  " + "  /  ".join(commands))
-    if len(items) > 5:
-        lines.append(f"\n另有 {len(items) - 5} 项，请在本机收件箱查看。")
+    if more:
+        lines.append(f"\n另有 {more} 项未展开，将分批提醒。")
     if tag:
         sample = (
             "A" if cards.choices_for(router.cfg["sources"][items[0]["source"]], items[0]) else "接手"
         )
         lines.append(
-            f"\n引用本条回复指令，或加短码直接发，例如 #{tag} {'' if single else '1'}{sample}。每次处理一项。"
+            f"\n请引用本条回复，或直接发 #{tag} {'' if single else '1'}{sample}。单独发指令无效。每次一项，接手会停止本次提醒。"
         )
     else:
         lines.append("\n用飞书“回复”这条消息，每次只发一个指令。")

@@ -249,7 +249,7 @@ class ReplyTests(unittest.TestCase):
         body = self.send()
         for private in ("请选片段", "近景", "远景"):
             self.assertNotIn(private, body)
-        self.assertIn("隐私模式", body)
+        self.assertIn("接手会停止本次提醒", body)
         self.assertIn("剪辑", body)
         self.assertEqual(self.process("A"), "ignored")
         self.assertEqual(self.process("推迟"), "recorded")

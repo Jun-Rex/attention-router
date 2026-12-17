@@ -90,6 +90,12 @@ def event_for(data, agent, source, instance, session, seq):
         label = "Claude Code" if agent == "claude" else "Codex"
         event.update(
             state="needs_human",
+            wait_code=hashlib.sha256(owner.encode()).hexdigest()[:8],
+            wait_kind="permission"
+            if data.get("notification_type") == "permission_prompt"
+            or data.get("method") in CODEX_APPROVAL
+            or data.get("waitingFor") == "permission prompt"
+            else "input",
             title=label + " 等待本人回应",
             action="回原会话检查待答问题或权限请求。",
             impact="当前步骤需要你回应。",

@@ -31,11 +31,16 @@ def marker(data):
         return hashlib.sha256(json.dumps(values).encode()).hexdigest()[:32]
 
     turn = "codex-hook-" + digest(ids[:2]) + "-"
-    return kind, turn, turn + digest(ids) if len(ids) == 3 else None
+    return (
+        kind,
+        turn,
+        turn + digest(ids) if len(ids) == 3 else None,
+        hashlib.sha256(ids[0].encode()).hexdigest()[:8],
+    )
 
 
 def record(router, observed, now):
-    kind, turn, key = observed
+    kind, turn, key, code = observed
     if kind in ("Stop", "Interrupt"):
         # Async command hooks can finish out of order. Keep only recent, hashed turn markers.
         with router.db:
@@ -59,7 +64,9 @@ def record(router, observed, now):
                     "key": key,
                     "seq": 1,
                     "state": "needs_human",
-                    "title": "Codex 发起了提问",
+                    "wait_code": code,
+                    "wait_kind": "question",
+                    "title": "Codex 等你回答",
                     "action": "回原会话核实问题是否仍需你回答。",
                     "impact": "暂未观察到对应回应，任务可能仍在继续。",
                     "expires": now + TTL,

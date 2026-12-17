@@ -106,6 +106,19 @@ def register(home, a, b, dest, title, latest=None):
         raise ValueError("请检查两份不同的本地原片、目录权限、标题和未占用的目标路径。") from None
 
 
+def local_comparison(home, key):
+    try:
+        line = manifest(home, key).read_text().splitlines()[0] + "\n"
+        check(record_key(line) == key)
+        files = json.loads(line)["files"]
+        return "    ".join(
+            f"{label} · {ascii(files[label]['name']) if not files[label]['name'].isprintable() else files[label]['name']}"
+            for label in ("A", "B")
+        )
+    except (OSError, TypeError, ValueError, IndexError, KeyError):
+        return "请在原任务中核对候选文件。"
+
+
 def publish(record, answer):
     dest = record["dest"]
     files = record["files"]

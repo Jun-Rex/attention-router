@@ -29,7 +29,7 @@ def unique(pairs):
     return result
 
 
-def read_event(directory, name, source, now):
+def read_event(directory, name, source, now, include_missed=False):
     if not re.fullmatch(r"[a-f0-9]{64}\.json", name):
         raise ValueError
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
@@ -58,14 +58,24 @@ def read_event(directory, name, source, now):
     event = {"source": source, "key": key, "seq": seq, "state": state}
     if state == "resolved" and set(item) == BASE:
         return event if now < issued + 86400 else None
-    if state != "needs_human" or set(item) != BASE | DISPLAY | {"expires"}:
+    short = {}
+    if "wait_code" in item or "wait_kind" in item:
+        if (
+            not isinstance(item.get("wait_code"), str)
+            or not re.fullmatch("[0-9a-f]{8}", item["wait_code"])
+            or item.get("wait_kind")
+            not in ("permission", "form", "question", "plan", "blocked", "input")
+        ):
+            raise ValueError
+        short = {"wait_code": item["wait_code"], "wait_kind": item["wait_kind"]}
+    if state != "needs_human" or set(item) != BASE | DISPLAY | {"expires"} | set(short):
         raise ValueError
     if not all(isinstance(item[k], str) for k in DISPLAY):
         raise ValueError
     expiry = issued + WAIT_SECONDS
     if type(item["expires"]) is not int or item["expires"] != expiry:
         raise ValueError
-    if expiry <= now:
+    if expiry <= now and not (include_missed and short and now < expiry + 43200):
         return None
     # Ignore every free-text field, even if the guest provided a valid snapshot.
     app = "Claude Code" if agent[1] == "claude" else "Codex"
@@ -75,10 +85,11 @@ def read_event(directory, name, source, now):
         action="回原会话检查待答问题或权限请求。",
         impact="当前步骤需要你回应。",
         expires=expiry,
+        **short,
     )
 
 
-def collect(path, source, now):
+def collect(path, source, now, include_missed=False):
     if not isinstance(source, str) or not SOURCE.fullmatch(source):
         return [], summary("invalid_source")
     if os.scandir not in os.supports_fd or os.open not in os.supports_dir_fd:
@@ -95,7 +106,7 @@ def collect(path, source, now):
                     try:
                         if not entry.is_file(follow_symlinks=False):
                             raise ValueError
-                        event = read_event(directory, entry.name, source, now)
+                        event = read_event(directory, entry.name, source, now, include_missed)
                     except (OSError, ValueError, RecursionError):
                         counts["status"] = "partial"
                         counts["rejected"] += 1
@@ -112,7 +123,7 @@ def collect(path, source, now):
     return events, counts
 
 
-def read_bounded(path, source, now, timeout=4):
+def read_bounded(path, source, now, timeout=4, *, include_missed=False):
     """All filesystem access to the shared path stays inside the disposable child."""
     argv = [
         sys.executable,
@@ -126,6 +137,8 @@ def read_bounded(path, source, now, timeout=4):
         "--now",
         str(now),
     ]
+    if include_missed:
+        argv.append("--include-missed")
     try:
         child = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
@@ -152,6 +165,7 @@ if __name__ == "__main__":
     parser.add_argument("--path", required=True)
     parser.add_argument("--source", required=True)
     parser.add_argument("--now", type=int, default=int(time.time()))
+    parser.add_argument("--include-missed", action="store_true")
     args = parser.parse_args()
-    events, counts = collect(args.path, args.source, args.now)
+    events, counts = collect(args.path, args.source, args.now, args.include_missed)
     print(json.dumps({"events": events, "summary": counts}))
